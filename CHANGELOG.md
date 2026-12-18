@@ -31,3 +31,7 @@ All notable changes to `norma` are documented here. This project adheres to
   `norma.retrieval`, `norma.blobs` (`ContentAddressedBlobStore`, atomic writers, `Envelope`),
   and `norma.jobs` (`SQLiteJobQueue` with leases/heartbeats/backoff/DLQ, inode-preserving
   POSIX `FileLock`, and `CircuitBreaker`).
+- P1 Shared Foundations: Added `norma.security` (`Redactor`, `RedactingLogFilter`,
+  `validate_public_http_url`), `norma.eval` (IR metrics `recall@k`/`precision@k`/`hit@k`/
+  `mrr`/`ndcg@k`, `EvalRunner`, A/B `compare_reports`), and `norma.web` (`canonicalize_url`,
+  SSRF-guarded conditional `CachedHttpFetcher`).

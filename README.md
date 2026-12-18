@@ -31,6 +31,9 @@ distributed backends.
   RRF & `GuardedReranker`, content-addressed immutable `ContentAddressedBlobStore`,
   integrity-verified `Envelope`, `SQLiteJobQueue` (leases/backoff/DLQ), inode-preserving
   `FileLock`, and `CircuitBreaker`.
+- **Security, Evaluation & Web (`norma.security`, `norma.eval`, `norma.web`)**:
+  `Redactor` + `RedactingLogFilter`, SSRF `validate_public_http_url`, IR metrics & A/B
+  `EvalRunner`, URL `canonicalize_url`, and ETag-revalidating `CachedHttpFetcher`.
 
 ## Installation
 
