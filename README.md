@@ -26,6 +26,11 @@ distributed backends.
   `WatermarkReplicaPusher` for local-first archive-to-server synchronization.
 - **Cross-language contracts (`contracts/`)**: Versioned JSON Schemas (Draft 2020-12) for
   non-Python consumers.
+- **Chunking, Context Packing, Blobs & Jobs (`norma.context`, `norma.blobs`, `norma.jobs`)**:
+  Offset-preserving `MarkdownSectionChunker`, budget-aware `ContextPacker`, N-channel weighted
+  RRF & `GuardedReranker`, content-addressed immutable `ContentAddressedBlobStore`,
+  integrity-verified `Envelope`, `SQLiteJobQueue` (leases/backoff/DLQ), inode-preserving
+  `FileLock`, and `CircuitBreaker`.
 
 ## Installation
 

@@ -26,3 +26,8 @@ All notable changes to `norma` are documented here. This project adheres to
   as core dependencies; added `AsyncChatClient`, `AsyncEmbeddingClient`, `AnthropicProvider`,
   `complete_structured` with auto-repair retries, `CostEstimator`, CJK bigram FTS5 mode,
   optional `numpy` SIMD batch vector scoring, and `jsonschema` Draft 2020-12 contract tests.
+- P0 Shared Foundations: Added `norma.context` (`MarkdownSectionChunker`, `make_excerpt`,
+  `ContextPacker`), N-channel weighted `fuse_channels` & `GuardedReranker` SPI in
+  `norma.retrieval`, `norma.blobs` (`ContentAddressedBlobStore`, atomic writers, `Envelope`),
+  and `norma.jobs` (`SQLiteJobQueue` with leases/heartbeats/backoff/DLQ, inode-preserving
+  POSIX `FileLock`, and `CircuitBreaker`).
