@@ -19,3 +19,6 @@ All notable changes to `norma` are documented here. This project adheres to
   `OpenAICompatibleProvider`, `SQLiteLLMCache`, `SQLiteUsageLedger`), `norma.memory`
   (`SQLiteRecallStore` with provenance enforcement, `SQLiteCheckpointStore`), and
   `norma.runtime` (`trace_span`, `BoundedPoller`, `MCPGuardrail`).
+- Phase 3: Optional `PostgresBackend` (`PostgresConfig`, `build_pg_schema_ddl`, lazy
+  `psycopg_pool` loading, RLS tenant scoping) and watermark-based `WatermarkReplicaPusher`
+  with `SQLiteReplicaSink` for zero-noop-write local-to-remote replication.
