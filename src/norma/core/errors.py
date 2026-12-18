@@ -52,10 +52,48 @@ class SyncConflictError(NormaError):
 class ProviderError(NormaError):
     """Raised when an LLM or embedding provider call fails."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool = False,
+        response: object | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.retryable = retryable
+        self.response = response
+        super().__init__(message)
+
 
 class RateLimitError(ProviderError):
     """Raised when an upstream provider signals throttling or rate limiting."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = 429,
+        response: object | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, retryable=True, response=response)
+
 
 class GuardrailViolationError(NormaError):
     """Raised when a runtime or MCP guardrail rejects an unsafe operation."""
+
+
+class BlobCorruptionError(NormaError):
+    """Raised when stored blob bytes fail SHA-256 content verification."""
+
+
+class EnvelopeError(NormaError):
+    """Raised when a versioned offline envelope has an unknown version or tampered hash."""
+
+
+class LockAcquisitionError(NormaError):
+    """Raised when an advisory lock cannot be acquired within its configured timeout."""
+
+
+class CircuitOpenError(NormaError):
+    """Raised when a call is rejected because its circuit breaker is currently open."""
