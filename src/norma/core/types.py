@@ -374,10 +374,10 @@ class UsageRecord:
 
 @dataclass(frozen=True, slots=True)
 class ChatMessage:
-    """Single message in an LLM chat exchange."""
+    """Single message in an LLM chat exchange (text or multimodal content blocks)."""
 
     role: Literal["system", "user", "assistant", "tool"]
-    content: str
+    content: str | Sequence[Mapping[str, Any]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,6 +391,25 @@ class ChatResponse:
     output_tokens: int = 0
     cached_input_tokens: int = 0
     cache_hit: bool = False
+    raw: dict[str, Any] = field(default_factory=dict)
+    finish_reason: str = ""
+    reasoning_content: str = ""
+    reasoning_tokens: int = 0
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    latency_ms: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionResponse:
+    """Normalized structured System-1 decision response (choice / noul / score)."""
+
+    model: str
+    provider: str
+    answers: dict[str, Any]
+    input_tokens: int = 0
+    latency_ms: float = 0.0
+    server_latency_ms: float | None = None
+    request_id: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
 

@@ -22,7 +22,13 @@ from norma.core.protocols import (
     ChatProvider,
     EmbeddingProvider,
 )
-from norma.core.types import ChatMessage, ChatResponse, EmbeddingResponse, UsageRecord
+from norma.core.types import (
+    ChatMessage,
+    ChatResponse,
+    DecisionResponse,
+    EmbeddingResponse,
+    UsageRecord,
+)
 from norma.llm.cache import SQLiteLLMCache, make_cache_key
 from norma.llm.ledger import SQLiteUsageLedger
 
@@ -101,22 +107,126 @@ def extract_json_object(text: str) -> Any:
 
 def _raise_for_http_error(provider_name: str, resp: httpx.Response) -> None:
     if resp.status_code == 429:
-        raise RateLimitError(f"HTTP 429 from {provider_name}")
+        raise RateLimitError(f"HTTP 429 from {provider_name}", status_code=429, response=resp)
+    if resp.status_code >= 500:
+        raise ProviderError(
+            f"HTTP {resp.status_code} from {provider_name}: {resp.text[:200]}",
+            status_code=resp.status_code,
+            retryable=True,
+            response=resp,
+        )
     if resp.status_code >= 400:
-        raise ProviderError(f"HTTP {resp.status_code} from {provider_name}: {resp.text[:200]}")
+        raise ProviderError(
+            f"HTTP {resp.status_code} from {provider_name}: {resp.text[:200]}",
+            status_code=resp.status_code,
+            retryable=False,
+            response=resp,
+        )
 
 
-def _parse_openai_chat(data: dict[str, Any], *, model: str, provider_name: str) -> ChatResponse:
-    choice = data["choices"][0]["message"]["content"]
-    usage = data.get("usage", {})
+def _should_retry_exception(exc: Exception) -> bool:
+    if isinstance(exc, RateLimitError):
+        return True
+    if isinstance(exc, ProviderError):
+        return exc.retryable
+    return True
+
+
+def _serialize_message_content(content: str | Sequence[Mapping[str, Any]]) -> Any:
+    if isinstance(content, str):
+        return content
+    return [dict(part) for part in content]
+
+
+def _build_openai_chat_payload(
+    messages: Sequence[ChatMessage],
+    *,
+    model: str,
+    temperature: float | None,
+    max_tokens: int | None,
+    seed: int | None,
+    reasoning_effort: str | None,
+    tools: Sequence[Mapping[str, Any]] | None,
+    tool_choice: Any,
+    response_format: Mapping[str, Any] | None,
+    extra_body: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": m.role, "content": _serialize_message_content(m.content)} for m in messages
+        ],
+    }
+    if temperature is not None:
+        payload["temperature"] = temperature
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    if seed is not None:
+        payload["seed"] = seed
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
+    if tools is not None:
+        payload["tools"] = [dict(t) for t in tools]
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
+    if response_format is not None:
+        payload["response_format"] = dict(response_format)
+    if extra_body:
+        payload.update(extra_body)
+    return payload
+
+
+def _parse_openai_chat(
+    data: dict[str, Any],
+    *,
+    model: str,
+    provider_name: str,
+    latency_ms: float = 0.0,
+) -> ChatResponse:
+    choice = data["choices"][0]
+    message = choice.get("message") or {}
+    raw_content = message.get("content")
+    content = "" if raw_content is None else str(raw_content)
+    reasoning_raw = message.get("reasoning_content")
+    reasoning_content = "" if reasoning_raw is None else str(reasoning_raw)
+    raw_tool_calls = message.get("tool_calls") or ()
+    tool_calls = tuple(dict(tc) for tc in raw_tool_calls if isinstance(tc, Mapping))
+    usage = data.get("usage") or {}
     prompt_details = usage.get("prompt_tokens_details") or {}
+    completion_details = usage.get("completion_tokens_details") or {}
     return ChatResponse(
-        content=str(choice),
+        content=content,
         model=str(data.get("model", model)),
         provider=provider_name,
         input_tokens=int(usage.get("prompt_tokens", 0)),
         output_tokens=int(usage.get("completion_tokens", 0)),
         cached_input_tokens=int(prompt_details.get("cached_tokens", 0)),
+        raw=data,
+        finish_reason=str(choice.get("finish_reason") or ""),
+        reasoning_content=reasoning_content,
+        reasoning_tokens=int(completion_details.get("reasoning_tokens", 0)),
+        tool_calls=tool_calls,
+        latency_ms=latency_ms,
+    )
+
+
+def _parse_systemone(
+    data: dict[str, Any],
+    *,
+    model: str,
+    provider_name: str,
+    latency_ms: float,
+) -> DecisionResponse:
+    usage = data.get("usage") or {}
+    server_lat = data.get("latency_ms")
+    return DecisionResponse(
+        model=str(data.get("model", model)),
+        provider=provider_name,
+        answers=dict(data.get("answers") or {}),
+        input_tokens=int(usage.get("input_tokens", 0)),
+        latency_ms=latency_ms,
+        server_latency_ms=float(server_lat) if server_lat is not None else None,
+        request_id=str(data.get("request_id") or ""),
         raw=data,
     )
 
@@ -139,12 +249,16 @@ def _build_anthropic_payload(
     messages: Sequence[ChatMessage],
     *,
     model: str,
-    temperature: float,
+    temperature: float | None,
     max_tokens: int | None,
+    extra_body: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    system_parts = [m.content for m in messages if m.role == "system"]
+    system_parts = [str(m.content) for m in messages if m.role == "system"]
     chat_msgs = [
-        {"role": "assistant" if m.role == "assistant" else "user", "content": m.content}
+        {
+            "role": "assistant" if m.role == "assistant" else "user",
+            "content": _serialize_message_content(m.content),
+        }
         for m in messages
         if m.role != "system"
     ]
@@ -152,19 +266,33 @@ def _build_anthropic_payload(
         "model": model,
         "messages": chat_msgs,
         "max_tokens": max_tokens or 1024,
-        "temperature": temperature,
     }
+    if temperature is not None:
+        payload["temperature"] = temperature
     if system_parts:
         payload["system"] = "\n\n".join(system_parts)
+    if extra_body:
+        payload.update(extra_body)
     return payload
 
 
-def _parse_anthropic_chat(data: dict[str, Any], *, model: str, provider_name: str) -> ChatResponse:
+def _parse_anthropic_chat(
+    data: dict[str, Any],
+    *,
+    model: str,
+    provider_name: str,
+    latency_ms: float = 0.0,
+) -> ChatResponse:
     blocks = data.get("content", [])
     text = "".join(
         str(block.get("text", ""))
         for block in blocks
         if isinstance(block, dict) and block.get("type") == "text"
+    )
+    thinking = "".join(
+        str(block.get("thinking", ""))
+        for block in blocks
+        if isinstance(block, dict) and block.get("type") == "thinking"
     )
     usage = data.get("usage", {})
     return ChatResponse(
@@ -175,26 +303,32 @@ def _parse_anthropic_chat(data: dict[str, Any], *, model: str, provider_name: st
         output_tokens=int(usage.get("output_tokens", 0)),
         cached_input_tokens=int(usage.get("cache_read_input_tokens", 0)),
         raw=data,
+        finish_reason=str(data.get("stop_reason") or ""),
+        reasoning_content=thinking,
+        latency_ms=latency_ms,
     )
 
 
 class OpenAICompatibleProvider:
-    """Pooled sync ``httpx`` provider for OpenAI-compatible Chat and Embedding APIs."""
+    """Pooled sync ``httpx`` provider for OpenAI-compatible Chat, Embedding, and SystemOne APIs."""
 
     def __init__(
         self,
         *,
         base_url: str,
-        api_key: str,
+        api_key: str = "",
         provider_name: str = "openai-compat",
         timeout_s: float = 60.0,
+        trust_env: bool = True,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.provider_name = provider_name
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
-            headers={"Authorization": f"Bearer {api_key}"},
+            headers=headers,
             timeout=timeout_s,
+            trust_env=trust_env,
             transport=transport,
         )
 
@@ -203,28 +337,88 @@ class OpenAICompatibleProvider:
         messages: Sequence[ChatMessage],
         *,
         model: str,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
+        seed: int | None = None,
+        reasoning_effort: str | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: Any = None,
+        response_format: Mapping[str, Any] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
     ) -> ChatResponse:
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
-            "temperature": temperature,
-        }
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
+        payload = _build_openai_chat_payload(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            seed=seed,
+            reasoning_effort=reasoning_effort,
+            tools=tools,
+            tool_choice=tool_choice,
+            response_format=response_format,
+            extra_body=extra_body,
+        )
+        start = time.monotonic()
         try:
             resp = self._client.post("/chat/completions", json=payload)
         except httpx.HTTPError as exc:
-            raise ProviderError(f"network error calling {self.provider_name}: {exc}") from exc
+            raise ProviderError(
+                f"network error calling {self.provider_name}: {exc}", retryable=True
+            ) from exc
+        latency_ms = (time.monotonic() - start) * 1000.0
         _raise_for_http_error(self.provider_name, resp)
-        return _parse_openai_chat(resp.json(), model=model, provider_name=self.provider_name)
+        return _parse_openai_chat(
+            resp.json(), model=model, provider_name=self.provider_name, latency_ms=latency_ms
+        )
+
+    def list_models(self) -> list[dict[str, Any]]:
+        """List available model descriptors from ``GET /models``."""
+        try:
+            resp = self._client.get("/models")
+        except httpx.HTTPError as exc:
+            raise ProviderError(
+                f"network error calling {self.provider_name}: {exc}", retryable=True
+            ) from exc
+        _raise_for_http_error(self.provider_name, resp)
+        data = resp.json().get("data")
+        return [dict(item) for item in data] if isinstance(data, list) else []
+
+    def complete_systemone(
+        self,
+        state: Any,
+        questions: Mapping[str, Mapping[str, Any]],
+        *,
+        model: str = "decision-model",
+        extra_body: Mapping[str, Any] | None = None,
+    ) -> DecisionResponse:
+        """Invoke a System-1 structured decision endpoint (``POST /systemone``)."""
+        payload: dict[str, Any] = {
+            "model": model,
+            "state": state,
+            "questions": {k: dict(v) for k, v in questions.items()},
+        }
+        if extra_body:
+            payload.update(extra_body)
+        start = time.monotonic()
+        try:
+            resp = self._client.post("/systemone", json=payload)
+        except httpx.HTTPError as exc:
+            raise ProviderError(
+                f"network error calling {self.provider_name}: {exc}", retryable=True
+            ) from exc
+        latency_ms = (time.monotonic() - start) * 1000.0
+        _raise_for_http_error(self.provider_name, resp)
+        return _parse_systemone(
+            resp.json(), model=model, provider_name=self.provider_name, latency_ms=latency_ms
+        )
 
     def embed(self, texts: Sequence[str], *, model: str) -> EmbeddingResponse:
         try:
             resp = self._client.post("/embeddings", json={"model": model, "input": list(texts)})
         except httpx.HTTPError as exc:
-            raise ProviderError(f"network error calling {self.provider_name}: {exc}") from exc
+            raise ProviderError(
+                f"network error calling {self.provider_name}: {exc}", retryable=True
+            ) from exc
         _raise_for_http_error(self.provider_name, resp)
         return _parse_openai_embeddings(resp.json(), model=model, provider_name=self.provider_name)
 
@@ -245,16 +439,19 @@ class AsyncOpenAICompatibleProvider:
         self,
         *,
         base_url: str,
-        api_key: str,
+        api_key: str = "",
         provider_name: str = "openai-compat",
         timeout_s: float = 60.0,
+        trust_env: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.provider_name = provider_name
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
-            headers={"Authorization": f"Bearer {api_key}"},
+            headers=headers,
             timeout=timeout_s,
+            trust_env=trust_env,
             transport=transport,
         )
 
@@ -263,22 +460,80 @@ class AsyncOpenAICompatibleProvider:
         messages: Sequence[ChatMessage],
         *,
         model: str,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
+        seed: int | None = None,
+        reasoning_effort: str | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: Any = None,
+        response_format: Mapping[str, Any] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
     ) -> ChatResponse:
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
-            "temperature": temperature,
-        }
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
+        payload = _build_openai_chat_payload(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            seed=seed,
+            reasoning_effort=reasoning_effort,
+            tools=tools,
+            tool_choice=tool_choice,
+            response_format=response_format,
+            extra_body=extra_body,
+        )
+        start = time.monotonic()
         try:
             resp = await self._client.post("/chat/completions", json=payload)
         except httpx.HTTPError as exc:
-            raise ProviderError(f"network error calling {self.provider_name}: {exc}") from exc
+            raise ProviderError(
+                f"network error calling {self.provider_name}: {exc}", retryable=True
+            ) from exc
+        latency_ms = (time.monotonic() - start) * 1000.0
         _raise_for_http_error(self.provider_name, resp)
-        return _parse_openai_chat(resp.json(), model=model, provider_name=self.provider_name)
+        return _parse_openai_chat(
+            resp.json(), model=model, provider_name=self.provider_name, latency_ms=latency_ms
+        )
+
+    async def list_models(self) -> list[dict[str, Any]]:
+        """List available model descriptors from ``GET /models``."""
+        try:
+            resp = await self._client.get("/models")
+        except httpx.HTTPError as exc:
+            raise ProviderError(
+                f"network error calling {self.provider_name}: {exc}", retryable=True
+            ) from exc
+        _raise_for_http_error(self.provider_name, resp)
+        data = resp.json().get("data")
+        return [dict(item) for item in data] if isinstance(data, list) else []
+
+    async def complete_systemone(
+        self,
+        state: Any,
+        questions: Mapping[str, Mapping[str, Any]],
+        *,
+        model: str = "decision-model",
+        extra_body: Mapping[str, Any] | None = None,
+    ) -> DecisionResponse:
+        """Invoke a System-1 structured decision endpoint (``POST /systemone``)."""
+        payload: dict[str, Any] = {
+            "model": model,
+            "state": state,
+            "questions": {k: dict(v) for k, v in questions.items()},
+        }
+        if extra_body:
+            payload.update(extra_body)
+        start = time.monotonic()
+        try:
+            resp = await self._client.post("/systemone", json=payload)
+        except httpx.HTTPError as exc:
+            raise ProviderError(
+                f"network error calling {self.provider_name}: {exc}", retryable=True
+            ) from exc
+        latency_ms = (time.monotonic() - start) * 1000.0
+        _raise_for_http_error(self.provider_name, resp)
+        return _parse_systemone(
+            resp.json(), model=model, provider_name=self.provider_name, latency_ms=latency_ms
+        )
 
     async def embed(self, texts: Sequence[str], *, model: str) -> EmbeddingResponse:
         try:
@@ -287,7 +542,9 @@ class AsyncOpenAICompatibleProvider:
                 json={"model": model, "input": list(texts)},
             )
         except httpx.HTTPError as exc:
-            raise ProviderError(f"network error calling {self.provider_name}: {exc}") from exc
+            raise ProviderError(
+                f"network error calling {self.provider_name}: {exc}", retryable=True
+            ) from exc
         _raise_for_http_error(self.provider_name, resp)
         return _parse_openai_embeddings(resp.json(), model=model, provider_name=self.provider_name)
 
@@ -306,6 +563,7 @@ class AnthropicProvider:
         anthropic_version: str = "2023-06-01",
         provider_name: str = "anthropic",
         timeout_s: float = 60.0,
+        trust_env: bool = True,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.provider_name = provider_name
@@ -313,6 +571,7 @@ class AnthropicProvider:
             base_url=base_url.rstrip("/"),
             headers={"x-api-key": api_key, "anthropic-version": anthropic_version},
             timeout=timeout_s,
+            trust_env=trust_env,
             transport=transport,
         )
 
@@ -321,21 +580,38 @@ class AnthropicProvider:
         messages: Sequence[ChatMessage],
         *,
         model: str,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
+        extra_body: Mapping[str, Any] | None = None,
     ) -> ChatResponse:
         payload = _build_anthropic_payload(
-            messages, model=model, temperature=temperature, max_tokens=max_tokens
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_body=extra_body,
         )
+        start = time.monotonic()
         try:
             resp = self._client.post("/v1/messages", json=payload)
         except httpx.HTTPError as exc:
-            raise ProviderError(f"network error calling {self.provider_name}: {exc}") from exc
+            raise ProviderError(
+                f"network error calling {self.provider_name}: {exc}", retryable=True
+            ) from exc
+        latency_ms = (time.monotonic() - start) * 1000.0
         _raise_for_http_error(self.provider_name, resp)
-        return _parse_anthropic_chat(resp.json(), model=model, provider_name=self.provider_name)
+        return _parse_anthropic_chat(
+            resp.json(), model=model, provider_name=self.provider_name, latency_ms=latency_ms
+        )
 
     def close(self) -> None:
         self._client.close()
+
+    def __enter__(self) -> AnthropicProvider:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
 
 class AsyncAnthropicProvider:
@@ -349,6 +625,7 @@ class AsyncAnthropicProvider:
         anthropic_version: str = "2023-06-01",
         provider_name: str = "anthropic",
         timeout_s: float = 60.0,
+        trust_env: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.provider_name = provider_name
@@ -356,6 +633,7 @@ class AsyncAnthropicProvider:
             base_url=base_url.rstrip("/"),
             headers={"x-api-key": api_key, "anthropic-version": anthropic_version},
             timeout=timeout_s,
+            trust_env=trust_env,
             transport=transport,
         )
 
@@ -364,18 +642,29 @@ class AsyncAnthropicProvider:
         messages: Sequence[ChatMessage],
         *,
         model: str,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
+        extra_body: Mapping[str, Any] | None = None,
     ) -> ChatResponse:
         payload = _build_anthropic_payload(
-            messages, model=model, temperature=temperature, max_tokens=max_tokens
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_body=extra_body,
         )
+        start = time.monotonic()
         try:
             resp = await self._client.post("/v1/messages", json=payload)
         except httpx.HTTPError as exc:
-            raise ProviderError(f"network error calling {self.provider_name}: {exc}") from exc
+            raise ProviderError(
+                f"network error calling {self.provider_name}: {exc}", retryable=True
+            ) from exc
+        latency_ms = (time.monotonic() - start) * 1000.0
         _raise_for_http_error(self.provider_name, resp)
-        return _parse_anthropic_chat(resp.json(), model=model, provider_name=self.provider_name)
+        return _parse_anthropic_chat(
+            resp.json(), model=model, provider_name=self.provider_name, latency_ms=latency_ms
+        )
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -449,22 +738,46 @@ class ChatClient:
         messages: Sequence[ChatMessage],
         *,
         model: str,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
         use_cache: bool = True,
         trace_id: str | None = None,
+        seed: int | None = None,
+        reasoning_effort: str | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: Any = None,
+        response_format: Mapping[str, Any] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
     ) -> ChatResponse:
+        extra_kwargs: dict[str, Any] = {}
+        if seed is not None:
+            extra_kwargs["seed"] = seed
+        if reasoning_effort is not None:
+            extra_kwargs["reasoning_effort"] = reasoning_effort
+        if tools is not None:
+            extra_kwargs["tools"] = tools
+        if tool_choice is not None:
+            extra_kwargs["tool_choice"] = tool_choice
+        if response_format is not None:
+            extra_kwargs["response_format"] = response_format
+        if extra_body is not None:
+            extra_kwargs["extra_body"] = extra_body
+
         cache_key: str | None = None
-        if use_cache and self._cache is not None and temperature == 0.0:
-            cache_key = make_cache_key(
-                "chat",
-                {
-                    "provider": self._provider.provider_name,
-                    "model": model,
-                    "max_tokens": max_tokens,
-                    "messages": [{"role": m.role, "content": m.content} for m in messages],
-                },
-            )
+        if use_cache and self._cache is not None and temperature in (0.0, None):
+            cache_payload: dict[str, Any] = {
+                "provider": self._provider.provider_name,
+                "model": model,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "messages": [
+                    {"role": m.role, "content": _serialize_message_content(m.content)}
+                    for m in messages
+                ],
+            }
+            if extra_kwargs:
+                cache_payload["extra"] = extra_kwargs
+            cache_key = make_cache_key("chat", cache_payload)
             cached = self._cache.get(cache_key)
             if cached is not None:
                 resp = ChatResponse(
@@ -475,6 +788,10 @@ class ChatClient:
                     output_tokens=int(cached.get("output_tokens", 0)),
                     cached_input_tokens=int(cached.get("cached_input_tokens", 0)),
                     cache_hit=True,
+                    finish_reason=str(cached.get("finish_reason", "")),
+                    reasoning_content=str(cached.get("reasoning_content", "")),
+                    reasoning_tokens=int(cached.get("reasoning_tokens", 0)),
+                    tool_calls=tuple(cached.get("tool_calls", ())),
                 )
                 _record_chat_usage(
                     self._ledger,
@@ -499,6 +816,7 @@ class ChatClient:
                         model=model,
                         temperature=temperature,
                         max_tokens=max_tokens,
+                        **extra_kwargs,
                     )
                 elapsed_ms = (time.monotonic() - start) * 1000.0
                 if cache_key is not None and self._cache is not None:
@@ -512,6 +830,10 @@ class ChatClient:
                             "input_tokens": resp.input_tokens,
                             "output_tokens": resp.output_tokens,
                             "cached_input_tokens": resp.cached_input_tokens,
+                            "finish_reason": resp.finish_reason,
+                            "reasoning_content": resp.reasoning_content,
+                            "reasoning_tokens": resp.reasoning_tokens,
+                            "tool_calls": list(resp.tool_calls),
                         },
                     )
                 _record_chat_usage(
@@ -526,7 +848,7 @@ class ChatClient:
                 return resp
             except Exception as exc:
                 last_exc = exc
-                if attempt >= self._retry.max_attempts:
+                if not _should_retry_exception(exc) or attempt >= self._retry.max_attempts:
                     break
                 delay = min(
                     self._retry.max_delay_s,
@@ -656,22 +978,46 @@ class AsyncChatClient:
         messages: Sequence[ChatMessage],
         *,
         model: str,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
         use_cache: bool = True,
         trace_id: str | None = None,
+        seed: int | None = None,
+        reasoning_effort: str | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: Any = None,
+        response_format: Mapping[str, Any] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
     ) -> ChatResponse:
+        extra_kwargs: dict[str, Any] = {}
+        if seed is not None:
+            extra_kwargs["seed"] = seed
+        if reasoning_effort is not None:
+            extra_kwargs["reasoning_effort"] = reasoning_effort
+        if tools is not None:
+            extra_kwargs["tools"] = tools
+        if tool_choice is not None:
+            extra_kwargs["tool_choice"] = tool_choice
+        if response_format is not None:
+            extra_kwargs["response_format"] = response_format
+        if extra_body is not None:
+            extra_kwargs["extra_body"] = extra_body
+
         cache_key: str | None = None
-        if use_cache and self._cache is not None and temperature == 0.0:
-            cache_key = make_cache_key(
-                "chat",
-                {
-                    "provider": self._provider.provider_name,
-                    "model": model,
-                    "max_tokens": max_tokens,
-                    "messages": [{"role": m.role, "content": m.content} for m in messages],
-                },
-            )
+        if use_cache and self._cache is not None and temperature in (0.0, None):
+            cache_payload: dict[str, Any] = {
+                "provider": self._provider.provider_name,
+                "model": model,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "messages": [
+                    {"role": m.role, "content": _serialize_message_content(m.content)}
+                    for m in messages
+                ],
+            }
+            if extra_kwargs:
+                cache_payload["extra"] = extra_kwargs
+            cache_key = make_cache_key("chat", cache_payload)
             cached = self._cache.get(cache_key)
             if cached is not None:
                 resp = ChatResponse(
@@ -682,6 +1028,10 @@ class AsyncChatClient:
                     output_tokens=int(cached.get("output_tokens", 0)),
                     cached_input_tokens=int(cached.get("cached_input_tokens", 0)),
                     cache_hit=True,
+                    finish_reason=str(cached.get("finish_reason", "")),
+                    reasoning_content=str(cached.get("reasoning_content", "")),
+                    reasoning_tokens=int(cached.get("reasoning_tokens", 0)),
+                    tool_calls=tuple(cached.get("tool_calls", ())),
                 )
                 _record_chat_usage(
                     self._ledger,
@@ -706,6 +1056,7 @@ class AsyncChatClient:
                         model=model,
                         temperature=temperature,
                         max_tokens=max_tokens,
+                        **extra_kwargs,
                     )
                 elapsed_ms = (time.monotonic() - start) * 1000.0
                 if cache_key is not None and self._cache is not None:
@@ -719,6 +1070,10 @@ class AsyncChatClient:
                             "input_tokens": resp.input_tokens,
                             "output_tokens": resp.output_tokens,
                             "cached_input_tokens": resp.cached_input_tokens,
+                            "finish_reason": resp.finish_reason,
+                            "reasoning_content": resp.reasoning_content,
+                            "reasoning_tokens": resp.reasoning_tokens,
+                            "tool_calls": list(resp.tool_calls),
                         },
                     )
                 _record_chat_usage(
@@ -733,7 +1088,7 @@ class AsyncChatClient:
                 return resp
             except Exception as exc:
                 last_exc = exc
-                if attempt >= self._retry.max_attempts:
+                if not _should_retry_exception(exc) or attempt >= self._retry.max_attempts:
                     break
                 delay = min(
                     self._retry.max_delay_s,
@@ -741,6 +1096,22 @@ class AsyncChatClient:
                 )
                 await self._sleep(delay)
 
+        elapsed_ms = (time.monotonic() - start) * 1000.0
+        if self._ledger is not None:
+            self._ledger.record(
+                UsageRecord(
+                    usage_id=f"u-{uuid.uuid4().hex[:12]}",
+                    namespace=self._namespace,
+                    provider=self._provider.provider_name,
+                    model=model,
+                    operation="chat",
+                    input_tokens=0,
+                    output_tokens=0,
+                    latency_ms=elapsed_ms,
+                    status="error",
+                    trace_id=trace_id,
+                )
+            )
         assert last_exc is not None
         if isinstance(last_exc, ProviderError):
             raise last_exc

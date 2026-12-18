@@ -362,7 +362,7 @@ class FakeChatProvider:
         messages: Sequence[ChatMessage],
         *,
         model: str,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
     ) -> ChatResponse:
         del temperature, max_tokens
@@ -377,7 +377,7 @@ class FakeChatProvider:
         else:
             last = messages[-1].content if messages else ""
             content = f"echo:{last}"
-        input_tokens = sum(max(1, len(m.content) // 4) for m in messages)
+        input_tokens = sum(max(1, len(str(m.content)) // 4) for m in messages)
         output_tokens = max(1, len(content) // 4)
         return ChatResponse(
             content=content,
@@ -429,7 +429,7 @@ class FakeAsyncChatProvider:
         messages: Sequence[ChatMessage],
         *,
         model: str,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
     ) -> ChatResponse:
         return self._inner.complete(

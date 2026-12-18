@@ -174,7 +174,7 @@ class ChatProvider(Protocol):
         messages: Sequence[ChatMessage],
         *,
         model: str,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
     ) -> ChatResponse: ...
 
@@ -199,7 +199,7 @@ class AsyncChatProvider(Protocol):
         messages: Sequence[ChatMessage],
         *,
         model: str,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int | None = None,
     ) -> ChatResponse: ...
 

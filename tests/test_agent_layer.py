@@ -23,6 +23,7 @@ from norma.llm import (
     AnthropicProvider,
     AsyncChatClient,
     AsyncEmbeddingClient,
+    AsyncOpenAICompatibleProvider,
     ChatClient,
     CostEstimator,
     EmbeddingClient,
@@ -31,6 +32,8 @@ from norma.llm import (
     RetryPolicy,
     SQLiteLLMCache,
     SQLiteUsageLedger,
+    inspect_llm_env,
+    load_llm_env,
 )
 from norma.memory import SQLiteCheckpointStore, SQLiteRecallStore
 from norma.retrieval import SQLiteFullTextBackend
@@ -339,6 +342,159 @@ class TestAgentLayer(unittest.TestCase):
                 anth.complete([ChatMessage(role="user", content="hi")], model="rate-limit")
         finally:
             anth.close()
+
+    def test_llm_env_allowlist_and_secret_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                "\n".join(
+                    [
+                        "# comment",
+                        'export LLM_BASE_URL="https://example.invalid/v1"',
+                        "LLM_API_KEY='synthetic-placeholder-key'",
+                        "LLM_MODEL=model-primary",
+                        "LLM_TIMEOUT=45",
+                        "LLM_TRUST_ENV=false",
+                        "LLM_MODEL_1=model-alt,https://alt.invalid/v1,alt-placeholder",
+                        "UNRELATED_SECRET=do-not-expose",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cfg = load_llm_env(env_path, base_environ={"LLM_MODEL": "env-override"})
+            self.assertEqual(cfg.base_url, "https://example.invalid/v1")
+            self.assertEqual(cfg.model, "env-override")
+            self.assertEqual(cfg.timeout_s, 45.0)
+            self.assertFalse(cfg.trust_env)
+            self.assertNotIn("synthetic-placeholder-key", repr(cfg))
+
+            alt = cfg.resolved_for_model("model-alt")
+            self.assertEqual(alt.base_url, "https://alt.invalid/v1")
+            self.assertEqual(alt.api_key, "alt-placeholder")
+
+            diag = inspect_llm_env(env_path, base_environ={})
+            self.assertTrue(diag["env_llm_ready"])
+            self.assertEqual(diag["env_llm_endpoint_scope"], "remote")
+            self.assertNotIn("synthetic-placeholder-key", json.dumps(diag))
+
+    def test_modern_openai_features_systemone_and_non_retryable_400(self) -> None:
+        seen_payloads: list[dict[str, object]] = []
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": "m-next"}]})
+            body = json.loads(request.content.decode("utf-8"))
+            seen_payloads.append(body)
+            if request.url.path == "/v1/systemone":
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": body["model"],
+                        "request_id": "req-1",
+                        "answers": {
+                            "cls": {"type": "choice", "choice": "bugfix", "confidence": 0.9}
+                        },
+                        "usage": {"input_tokens": 42},
+                        "latency_ms": 12.5,
+                    },
+                )
+            if body.get("model") == "bad-param":
+                return httpx.Response(400, json={"error": {"message": "bad param"}})
+            return httpx.Response(
+                200,
+                json={
+                    "model": body["model"],
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "content": None,
+                                "reasoning_content": "plan tool",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "lookup", "arguments": '{"q":"x"}'},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 12,
+                        "completion_tokens": 9,
+                        "completion_tokens_details": {"reasoning_tokens": 5},
+                    },
+                },
+            )
+
+        with OpenAICompatibleProvider(
+            base_url="https://mock.local/v1",
+            api_key="",
+            trust_env=False,
+            transport=httpx.MockTransport(handler),
+        ) as provider:
+            self.assertEqual([m["id"] for m in provider.list_models()], ["m-next"])
+            resp = provider.complete(
+                [ChatMessage(role="user", content=[{"type": "text", "text": "find x"}])],
+                model="m-next",
+                temperature=None,
+                tools=[{"type": "function", "function": {"name": "lookup", "parameters": {}}}],
+                extra_body={"enable_thinking": True},
+            )
+            self.assertEqual(resp.content, "")
+            self.assertEqual(resp.finish_reason, "tool_calls")
+            self.assertEqual(resp.reasoning_content, "plan tool")
+            self.assertEqual(resp.reasoning_tokens, 5)
+            self.assertEqual(len(resp.tool_calls), 1)
+            self.assertNotIn("temperature", seen_payloads[-1])
+            self.assertTrue(seen_payloads[-1]["enable_thinking"])
+
+            dec = provider.complete_systemone(
+                {"text": "oom crash"},
+                {
+                    "cls": {
+                        "type": "choice",
+                        "instructions": "classify",
+                        "criteria": {"bugfix": "b"},
+                    }
+                },
+            )
+            self.assertEqual(dec.answers["cls"]["choice"], "bugfix")
+            self.assertEqual(dec.server_latency_ms, 12.5)
+
+            # Non-retryable 400 must fail immediately on first attempt.
+            before = calls
+            client = ChatClient(provider, retry=RetryPolicy(max_attempts=3, base_delay_s=0.0))
+            with self.assertRaises(ProviderError) as ctx:
+                client.complete([ChatMessage(role="user", content="x")], model="bad-param")
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertFalse(ctx.exception.retryable)
+            self.assertEqual(calls - before, 1)
+
+        async def _check_async() -> None:
+            async_provider = AsyncOpenAICompatibleProvider(
+                base_url="https://mock.local/v1",
+                api_key="test-placeholder",
+                trust_env=False,
+                transport=httpx.MockTransport(handler),
+            )
+            try:
+                models = await async_provider.list_models()
+                self.assertEqual([m["id"] for m in models], ["m-next"])
+                dec = await async_provider.complete_systemone(
+                    {"text": "oom"},
+                    {"cls": {"type": "noul", "instructions": "urgent?"}},
+                )
+                self.assertEqual(dec.input_tokens, 42)
+            finally:
+                await async_provider.aclose()
+
+        asyncio.run(_check_async())
 
 
 if __name__ == "__main__":
