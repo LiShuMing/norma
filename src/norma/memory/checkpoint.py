@@ -45,15 +45,10 @@ class SQLiteCheckpointStore:
         with self._backend.transaction() as conn:
             conn.execute(
                 f"""
-                INSERT INTO {_CHECKPOINTS_TABLE}(
+                INSERT OR REPLACE INTO {_CHECKPOINTS_TABLE}(
                     tenant_id, namespace, thread_id, checkpoint_id,
                     step, parent_id, state_json, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(tenant_id, namespace, thread_id, checkpoint_id) DO UPDATE SET
-                    step = excluded.step,
-                    parent_id = excluded.parent_id,
-                    state_json = excluded.state_json,
-                    created_at = excluded.created_at
                 """,
                 (
                     checkpoint.tenant_id,

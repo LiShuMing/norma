@@ -1,6 +1,8 @@
 """Norma: local-first storage, hybrid retrieval, and AI agent infrastructure."""
 
 from norma.core import (
+    AsyncChatProvider,
+    AsyncEmbeddingProvider,
     BackendNotFoundError,
     BackendRegistry,
     ChatMessage,
@@ -48,6 +50,8 @@ __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
+    "AsyncChatProvider",
+    "AsyncEmbeddingProvider",
     "BackendNotFoundError",
     "BackendRegistry",
     "ChatMessage",

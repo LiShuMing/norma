@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
 import math
@@ -51,9 +52,42 @@ def unpack_f32(blob: bytes, dimension: int) -> tuple[float, ...]:
     return struct.unpack(f"<{dimension}f", blob)
 
 
+def numpy_available() -> bool:
+    """Return True if optional ``numpy`` SIMD vector scoring is available."""
+    return importlib.util.find_spec("numpy") is not None
+
+
 def sqlite_vec_available() -> bool:
     """Return True if the optional ``sqlite-vec`` Python package is importable."""
     return importlib.util.find_spec("sqlite_vec") is not None
+
+
+def _score_rows_numpy(
+    rows: list[dict[str, object]],
+    qvec: tuple[float, ...],
+    *,
+    dimension: int,
+    metric: str,
+) -> list[float]:
+    """Compute exact similarity scores in one vectorized float32 matrix operation."""
+    np = importlib.import_module("numpy")
+    expected_bytes = dimension * 4
+    buf = bytearray(len(rows) * expected_bytes)
+    for idx, row in enumerate(rows):
+        blob = bytes(row["values_blob"])  # type: ignore[arg-type]
+        if len(blob) != expected_bytes:
+            raise VectorDimensionError(
+                f"corrupt vector BLOB: expected {expected_bytes} bytes, got {len(blob)}"
+            )
+        start = idx * expected_bytes
+        buf[start : start + expected_bytes] = blob
+    matrix = np.frombuffer(buf, dtype="<f4").reshape(len(rows), dimension)
+    query_arr = np.asarray(qvec, dtype="<f4")
+    if metric in ("cosine", "dot"):
+        scores = matrix @ query_arr
+    else:
+        scores = -np.linalg.norm(matrix - query_arr, axis=1)
+    return [float(s) for s in scores.tolist()]
 
 
 class SQLiteVectorBackend:
@@ -64,11 +98,27 @@ class SQLiteVectorBackend:
     for optional ANN support.
     """
 
-    def __init__(self, backend: SQLiteBackend, *, source_machine_id: str = "local") -> None:
+    def __init__(
+        self,
+        backend: SQLiteBackend,
+        *,
+        source_machine_id: str = "local",
+        prefer_numpy: bool = True,
+    ) -> None:
         self._backend = backend
         self._source_machine_id = source_machine_id
         self._has_sqlite_vec = sqlite_vec_available()
+        self._use_numpy = prefer_numpy and numpy_available()
         self._ensure_tables()
+
+    @property
+    def acceleration_tier(self) -> str:
+        """Return the active scoring path (``sqlite-vec``, ``numpy-f32``, or ``python-f32``)."""
+        if self._has_sqlite_vec:
+            return "sqlite-vec"
+        if self._use_numpy:
+            return "numpy-f32"
+        return "python-f32"
 
     def _ensure_tables(self) -> None:
         with self._backend.transaction() as conn:
@@ -315,16 +365,10 @@ class SQLiteVectorBackend:
         with self._backend.transaction() as conn:
             conn.executemany(
                 f"""
-                INSERT INTO {_VECTORS_TABLE}(
+                INSERT OR REPLACE INTO {_VECTORS_TABLE}(
                     generation_id, record_id, namespace, parent_id,
                     version, metadata_json, values_blob
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(generation_id, record_id) DO UPDATE SET
-                    namespace = excluded.namespace,
-                    parent_id = excluded.parent_id,
-                    version = excluded.version,
-                    metadata_json = excluded.metadata_json,
-                    values_blob = excluded.values_blob
                 """,
                 payloads,
             )
@@ -401,25 +445,51 @@ class SQLiteVectorBackend:
             )
 
         hits: list[VectorHit] = []
-        for row in rows:
+        if rows and self._use_numpy:
             if deadline is not None and time.monotonic() > deadline:
-                raise QueryBudgetExceededError("vector search exceeded deadline during scan")
-            stored = unpack_f32(bytes(row["values_blob"]), gen.dimension)
-            if gen.metric in ("cosine", "dot"):
-                score = sum(a * b for a, b in zip(stored, qvec, strict=True))
-            else:
-                score = -math.sqrt(sum((a - b) ** 2 for a, b in zip(stored, qvec, strict=True)))
-            if score >= min_score:
-                hits.append(
-                    VectorHit(
-                        record_id=str(row["record_id"]),
-                        score=score,
-                        namespace=str(row["namespace"]),
-                        parent_id=str(row["parent_id"]) if row["parent_id"] is not None else None,
-                        version=str(row["version"]),
-                        metadata=json.loads(str(row["metadata_json"])),
+                raise QueryBudgetExceededError("vector search exceeded deadline before scoring")
+            scores = _score_rows_numpy(
+                rows,
+                qvec,
+                dimension=gen.dimension,
+                metric=gen.metric,
+            )
+            for row, score in zip(rows, scores, strict=True):
+                if score >= min_score:
+                    hits.append(
+                        VectorHit(
+                            record_id=str(row["record_id"]),
+                            score=score,
+                            namespace=str(row["namespace"]),
+                            parent_id=(
+                                str(row["parent_id"]) if row["parent_id"] is not None else None
+                            ),
+                            version=str(row["version"]),
+                            metadata=json.loads(str(row["metadata_json"])),
+                        )
                     )
-                )
+        else:
+            for row in rows:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise QueryBudgetExceededError("vector search exceeded deadline during scan")
+                stored = unpack_f32(bytes(row["values_blob"]), gen.dimension)
+                if gen.metric in ("cosine", "dot"):
+                    score = sum(a * b for a, b in zip(stored, qvec, strict=True))
+                else:
+                    score = -math.sqrt(sum((a - b) ** 2 for a, b in zip(stored, qvec, strict=True)))
+                if score >= min_score:
+                    hits.append(
+                        VectorHit(
+                            record_id=str(row["record_id"]),
+                            score=score,
+                            namespace=str(row["namespace"]),
+                            parent_id=(
+                                str(row["parent_id"]) if row["parent_id"] is not None else None
+                            ),
+                            version=str(row["version"]),
+                            metadata=json.loads(str(row["metadata_json"])),
+                        )
+                    )
         hits.sort(key=lambda h: (-h.score, h.record_id))
         return hits[:limit]
 

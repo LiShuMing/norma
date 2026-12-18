@@ -411,3 +411,45 @@ class FakeEmbeddingProvider:
             provider=self.provider_name,
             input_tokens=tokens,
         )
+
+
+class FakeAsyncChatProvider:
+    """Async wrapper over :class:`FakeChatProvider` for offline asyncio tests."""
+
+    def __init__(self, inner: FakeChatProvider | None = None) -> None:
+        self._inner = inner or FakeChatProvider()
+        self.provider_name = self._inner.provider_name
+
+    @property
+    def call_count(self) -> int:
+        return self._inner.call_count
+
+    async def complete(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        model: str,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> ChatResponse:
+        return self._inner.complete(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
+
+class FakeAsyncEmbeddingProvider:
+    """Async wrapper over :class:`FakeEmbeddingProvider` for offline asyncio tests."""
+
+    def __init__(self, *, dimension: int = 8) -> None:
+        self._inner = FakeEmbeddingProvider(dimension=dimension)
+        self.provider_name = self._inner.provider_name
+
+    @property
+    def call_count(self) -> int:
+        return self._inner.call_count
+
+    async def embed(self, texts: Sequence[str], *, model: str) -> EmbeddingResponse:
+        return self._inner.embed(texts, model=model)

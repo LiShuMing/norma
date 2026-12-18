@@ -6,39 +6,44 @@ distributed backends.
 
 ## Design Pillars
 
-- **Zero-dependency microkernel (`norma.core`)**: Python 3.11+ stdlib-only SPI `Protocol`s,
-  explicit `StorageCapabilities`, `CompositeStore` domain routing, typed errors, and a
+- **Core SPI & Pragmatic Ecosystem (`norma.core`)**: Clean SPI `Protocol`s, explicit
+  `StorageCapabilities`, `CompositeStore` domain routing, typed errors, and a
   `BackendRegistry` supporting standard `pyproject.toml` extras plus optional stdlib
-  `importlib.metadata.entry_points` discovery.
+  `importlib.metadata.entry_points` discovery. Built on proven Python libraries
+  (`pydantic` v2, `httpx`, `opentelemetry-api`) rather than reinventing HTTP pooling,
+  structured validation, or tracing.
 - **Production SQLite core (`norma.storage`, `norma.retrieval`)**: WAL mode, single-writer
   serialization + reader pool, `BulkReadLane` read isolation, tracked `MigrationRunner`
-  (`__norma_migrations`), `SyncStateStore`, atomic rebuild, Guarded FTS5 with CJK
-  normalization, Generation-based vector indexes (L0 float32 BLOB / L1 `sqlite-vec`), and
-  RRF `HybridRetriever`.
-- **Agent runtime primitives (`norma.llm`, `norma.memory`, `norma.runtime`)**: Concurrency-
-  limited Chat & Embedding clients with retries, content-hash caching, and SQLite/store-backed
-  usage ledger; provenance-bound `RecallStore` & `CheckpointStore`; telemetry hooks, bounded
-  `Poller`, and MCP read/write guardrails.
+  (`__norma_migrations`), `SyncStateStore`, atomic rebuild, Guarded FTS5 with CJK bigram
+  normalization, Generation-based vector indexes (L0 float32 / L0.5 `numpy` SIMD / L1
+  `sqlite-vec`), and RRF `HybridRetriever`.
+- **Agent runtime primitives (`norma.llm`, `norma.memory`, `norma.runtime`)**: Sync & Async
+  `httpx` providers (OpenAI-compatible + Anthropic), Pydantic v2 `complete_structured` with
+  auto-repair retries, content-hash cache, cost/usage ledger, provenance-bound `RecallStore`
+  & `CheckpointStore`, OpenTelemetry tracing bridge, `BoundedPoller`, and MCP guardrails.
 - **PostgreSQL & Replica Sync (`norma.storage.postgres`, `norma.storage.sync_pusher`)**:
   PostgreSQL (`tsvector` + `pgvector`) adapter contract and watermark-based
-  `SQLiteToPostgresPusher` for local-first archive-to-server synchronization.
-- **Cross-language contracts (`contracts/`)**: Versioned JSON Schemas for non-Python consumers.
+  `WatermarkReplicaPusher` for local-first archive-to-server synchronization.
+- **Cross-language contracts (`contracts/`)**: Versioned JSON Schemas (Draft 2020-12) for
+  non-Python consumers.
 
 ## Installation
 
 ```bash
-# Core + SQLite (zero third-party runtime dependencies)
+# Core + SQLite + httpx/pydantic/opentelemetry-api
 uv pip install -e .
 
-# With optional extras
-uv pip install -e ".[sqlite-vec]"
-uv pip install -e ".[postgres,pgvector,llm]"
+# With optional high-performance local vector acceleration
+uv pip install -e ".[all-local]"
+
+# With PostgreSQL + pgvector
+uv pip install -e ".[postgres,pgvector]"
 ```
 
 ## Verification
 
 ```bash
-python3.12 -m unittest discover -s tests -v
+pytest -v
 ruff check src tests
 ruff format --check src tests
 ```

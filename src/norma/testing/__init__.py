@@ -1,6 +1,8 @@
 """Testing utilities, independent fakes, and TCK contract suites for Norma."""
 
 from norma.testing.fakes import (
+    FakeAsyncChatProvider,
+    FakeAsyncEmbeddingProvider,
     FakeChatProvider,
     FakeEmbeddingProvider,
     InMemoryFullTextBackend,
@@ -14,6 +16,8 @@ from norma.testing.tck import (
 )
 
 __all__ = [
+    "FakeAsyncChatProvider",
+    "FakeAsyncEmbeddingProvider",
     "FakeChatProvider",
     "FakeEmbeddingProvider",
     "FullTextContractMixin",

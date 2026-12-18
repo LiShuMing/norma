@@ -17,6 +17,8 @@ CONTRACTS_DIR = REPO_ROOT / "contracts"
 EXPECTED_CORE_EXPORTS = frozenset(
     {
         "__version__",
+        "AsyncChatProvider",
+        "AsyncEmbeddingProvider",
         "BackendNotFoundError",
         "BackendRegistry",
         "ChatMessage",

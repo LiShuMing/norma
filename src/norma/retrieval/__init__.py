@@ -9,6 +9,7 @@ from norma.retrieval.hybrid import HybridConfig, HybridRetriever, reciprocal_ran
 from norma.retrieval.vector import (
     SNAPSHOT_FORMAT,
     SQLiteVectorBackend,
+    numpy_available,
     pack_f32,
     sqlite_vec_available,
     unpack_f32,
@@ -22,6 +23,7 @@ __all__ = [
     "SQLiteVectorBackend",
     "build_guarded_fts_query",
     "normalize_cjk_for_fts",
+    "numpy_available",
     "pack_f32",
     "reciprocal_rank_fusion",
     "sqlite_vec_available",

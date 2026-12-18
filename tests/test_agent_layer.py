@@ -2,18 +2,36 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
+
+import httpx
+from pydantic import BaseModel, Field
 
 from norma.core import (
     ChatMessage,
     CheckpointRecord,
     GuardrailViolationError,
     ProviderError,
+    RateLimitError,
     RecallRecord,
 )
-from norma.llm import ChatClient, EmbeddingClient, RetryPolicy, SQLiteLLMCache, SQLiteUsageLedger
+from norma.llm import (
+    AnthropicProvider,
+    AsyncChatClient,
+    AsyncEmbeddingClient,
+    ChatClient,
+    CostEstimator,
+    EmbeddingClient,
+    ModelPricing,
+    OpenAICompatibleProvider,
+    RetryPolicy,
+    SQLiteLLMCache,
+    SQLiteUsageLedger,
+)
 from norma.memory import SQLiteCheckpointStore, SQLiteRecallStore
 from norma.retrieval import SQLiteFullTextBackend
 from norma.runtime import (
@@ -24,7 +42,17 @@ from norma.runtime import (
     trace_span,
 )
 from norma.storage import SQLiteBackend
-from norma.testing.fakes import FakeChatProvider, FakeEmbeddingProvider
+from norma.testing.fakes import (
+    FakeAsyncChatProvider,
+    FakeAsyncEmbeddingProvider,
+    FakeChatProvider,
+    FakeEmbeddingProvider,
+)
+
+
+class _StructuredSummary(BaseModel):
+    status: str
+    score: int = Field(ge=0, le=100)
 
 
 class TestAgentLayer(unittest.TestCase):
@@ -189,6 +217,128 @@ class TestAgentLayer(unittest.TestCase):
                 guard.check_tool_call("search", {"q": "x" * 200})
             with self.assertRaises(GuardrailViolationError):
                 guard.check_path_contained(root.parent / "outside.txt")
+
+    def test_structured_pydantic_output_with_auto_repair_and_cost(self) -> None:
+        responses = iter(['{"status": "ok", "score": 999}', '{"status": "ok", "score": 88}'])
+        with SQLiteBackend(":memory:") as db:
+            ledger = SQLiteUsageLedger(db)
+            pricing = CostEstimator(
+                {"demo-llm": ModelPricing(input_per_million=2.0, output_per_million=8.0)}
+            )
+            provider = FakeChatProvider(responder=lambda _msgs, _model: next(responses))
+            client = ChatClient(provider, ledger=ledger, cost_estimator=pricing)
+            result = client.complete_structured(
+                [ChatMessage(role="user", content="grade this")],
+                response_model=_StructuredSummary,
+                model="demo-llm",
+                validation_retries=1,
+            )
+            self.assertEqual(result, _StructuredSummary(status="ok", score=88))
+            self.assertEqual(provider.call_count, 2)
+            self.assertGreater(ledger.summary()["total_cost_usd"], 0.0)
+
+    def test_async_chat_and_embedding_clients(self) -> None:
+        async def _run() -> None:
+            with SQLiteBackend(":memory:") as db:
+                cache = SQLiteLLMCache(db)
+                ledger = SQLiteUsageLedger(db)
+                chat_provider = FakeAsyncChatProvider(
+                    FakeChatProvider(responder=lambda _m, _model: '{"status": "pass", "score": 95}')
+                )
+                chat = AsyncChatClient(chat_provider, cache=cache, ledger=ledger)
+                res = await chat.complete_structured(
+                    [ChatMessage(role="user", content="check")],
+                    response_model=_StructuredSummary,
+                    model="async-m",
+                )
+                self.assertEqual(res.score, 95)
+
+                emb_provider = FakeAsyncEmbeddingProvider(dimension=4)
+                emb = AsyncEmbeddingClient(emb_provider, cache=cache, ledger=ledger)
+                e1 = await emb.embed(["hello", "world"], model="emb-m")
+                e2 = await emb.embed(["hello", "world"], model="emb-m")
+                self.assertEqual(e1.vectors, e2.vectors)
+                self.assertTrue(e2.cache_hit)
+                self.assertEqual(emb_provider.call_count, 1)
+
+        asyncio.run(_run())
+
+    def test_httpx_openai_and_anthropic_providers_with_mock_transport(self) -> None:
+        def openai_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/chat/completions":
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": "gpt-test",
+                        "choices": [{"message": {"content": "hello-openai"}}],
+                        "usage": {
+                            "prompt_tokens": 100,
+                            "completion_tokens": 20,
+                            "prompt_tokens_details": {"cached_tokens": 50},
+                        },
+                    },
+                )
+            if request.url.path == "/v1/embeddings":
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": "emb-test",
+                        "data": [{"index": 0, "embedding": [0.6, 0.8]}],
+                        "usage": {"prompt_tokens": 8},
+                    },
+                )
+            return httpx.Response(429, text="rate limited")
+
+        with OpenAICompatibleProvider(
+            base_url="https://mock.local/v1",
+            api_key="test-placeholder",
+            transport=httpx.MockTransport(openai_handler),
+        ) as provider:
+            chat_resp = provider.complete(
+                [ChatMessage(role="user", content="hi")],
+                model="gpt-test",
+            )
+            self.assertEqual(chat_resp.content, "hello-openai")
+            self.assertEqual(chat_resp.cached_input_tokens, 50)
+            emb_resp = provider.embed(["hi"], model="emb-test")
+            self.assertEqual(emb_resp.vectors, ((0.6, 0.8),))
+
+        def anthropic_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("model") == "rate-limit":
+                return httpx.Response(429, text="slow down")
+            self.assertEqual(body.get("system"), "be brief")
+            return httpx.Response(
+                200,
+                json={
+                    "model": "claude-test",
+                    "content": [{"type": "text", "text": "hello-anthropic"}],
+                    "usage": {
+                        "input_tokens": 40,
+                        "output_tokens": 10,
+                        "cache_read_input_tokens": 15,
+                    },
+                },
+            )
+
+        anth = AnthropicProvider(
+            api_key="test-placeholder",
+            transport=httpx.MockTransport(anthropic_handler),
+        )
+        try:
+            resp = anth.complete(
+                [
+                    ChatMessage(role="system", content="be brief"),
+                    ChatMessage(role="user", content="hi"),
+                ],
+                model="claude-test",
+            )
+            self.assertEqual(resp.content, "hello-anthropic")
+            self.assertEqual(resp.cached_input_tokens, 15)
+            with self.assertRaises(RateLimitError):
+                anth.complete([ChatMessage(role="user", content="hi")], model="rate-limit")
+        finally:
+            anth.close()
 
 
 if __name__ == "__main__":

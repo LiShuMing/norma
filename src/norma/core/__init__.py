@@ -18,6 +18,8 @@ from norma.core.errors import (
     VectorValidationError,
 )
 from norma.core.protocols import (
+    AsyncChatProvider,
+    AsyncEmbeddingProvider,
     ChatProvider,
     EmbeddingProvider,
     FullTextBackend,
@@ -52,6 +54,8 @@ from norma.core.types import (
 )
 
 __all__ = [
+    "AsyncChatProvider",
+    "AsyncEmbeddingProvider",
     "BackendNotFoundError",
     "BackendRegistry",
     "ChatMessage",

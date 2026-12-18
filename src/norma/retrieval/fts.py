@@ -13,34 +13,60 @@ from norma.storage.sqlite import SQLiteBackend
 _DOCS_TABLE = "__norma_fts_docs"
 _FTS_TABLE = "__norma_fts_index"
 
-_CJK_RE = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af])")
-_TERM_RE = re.compile(r"[A-Za-z0-9_]+|[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+_TOKEN_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+|[A-Za-z0-9_]+")
 
 
-def normalize_cjk_for_fts(text: str | None) -> str:
-    """Space-separate CJK characters so SQLite FTS5 ``unicode61`` indexes every ideograph."""
+def normalize_cjk_for_fts(text: str | None, *, mode: str = "bigram") -> str:
+    """Convert mixed CJK/ASCII text into ``unicode61``-indexable tokens.
+
+    - ``bigram`` (default): ASCII runs stay intact (lowercased); CJK runs of length >= 2
+      emit overlapping bigrams (plus single chars for length == 1) so multi-character
+      Chinese/Japanese/Korean phrases match contiguously with accurate BM25 ranking.
+    - ``unigram``: emits space-separated single CJK characters.
+    """
     if not text:
         return ""
-    spaced = _CJK_RE.sub(r" \1 ", text)
-    return " ".join(spaced.split())
+    tokens: list[str] = []
+    for match in _TOKEN_RUN_RE.finditer(text):
+        run = match.group(0)
+        if _CJK_RUN_RE.fullmatch(run):
+            if mode == "unigram" or len(run) == 1:
+                tokens.extend(run)
+            else:
+                tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
+        else:
+            tokens.append(run.lower())
+    return " ".join(tokens)
 
 
-def build_guarded_fts_query(raw_query: str) -> str:
+def build_guarded_fts_query(raw_query: str, *, mode: str = "bigram") -> str:
     """Convert arbitrary user input into a safe FTS5 MATCH expression.
 
-    Extracts alphanumeric and CJK tokens and quotes each token individually so punctuation
-    or reserved keywords (``AND``, ``OR``, ``NOT``, ``NEAR``, ``*``, ``:``) can never
-    trigger an FTS5 syntax error.
+    Quotes every emitted token or bigram phrase so punctuation and reserved FTS5 operators
+    (``AND``, ``OR``, ``NOT``, ``NEAR``, ``*``, ``:``) can never raise syntax errors.
     """
-    tokens = _TERM_RE.findall(raw_query)
-    if not tokens:
+    runs = _TOKEN_RUN_RE.findall(raw_query)
+    if not runs:
         return ""
-    seen: list[str] = []
-    for tok in tokens:
-        lowered = tok.lower()
-        if lowered not in seen:
-            seen.append(lowered)
-    return " AND ".join(f'"{tok}"' for tok in seen)
+    parts: list[str] = []
+    for run in runs:
+        if _CJK_RUN_RE.fullmatch(run):
+            if mode == "unigram" or len(run) == 1:
+                for ch in run:
+                    part = f'"{ch}"'
+                    if part not in parts:
+                        parts.append(part)
+            else:
+                phrase = " ".join(run[i : i + 2] for i in range(len(run) - 1))
+                part = f'"{phrase}"'
+                if part not in parts:
+                    parts.append(part)
+        else:
+            part = f'"{run.lower()}"'
+            if part not in parts:
+                parts.append(part)
+    return " AND ".join(parts)
 
 
 def _indexed_content_hash(doc: FullTextDocument) -> str:

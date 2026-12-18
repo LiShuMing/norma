@@ -18,6 +18,11 @@ class TestContracts(unittest.TestCase):
         required = set(schema["required"])
         self.assertTrue(required.issubset(payload.keys()))
         self.assertTrue(set(payload.keys()).issubset(allowed))
+        try:
+            import jsonschema
+        except ImportError:
+            return
+        jsonschema.Draft202012Validator(schema).validate(payload)
 
     def test_vector_generation_contract_roundtrip(self) -> None:
         gen = VectorGeneration(generation_id="g1", model_id="text-embed-3", dimension=1536)

@@ -58,21 +58,11 @@ class SQLiteRecallStore:
         with self._backend.transaction() as conn:
             conn.execute(
                 f"""
-                INSERT INTO {_RECALL_TABLE}(
+                INSERT OR REPLACE INTO {_RECALL_TABLE}(
                     tenant_id, namespace, record_id, kind, content, evidence_refs_json,
                     confidence, metadata_json, tombstone, origin, source_machine_id,
                     created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(tenant_id, namespace, record_id) DO UPDATE SET
-                    kind = excluded.kind,
-                    content = excluded.content,
-                    evidence_refs_json = excluded.evidence_refs_json,
-                    confidence = excluded.confidence,
-                    metadata_json = excluded.metadata_json,
-                    tombstone = excluded.tombstone,
-                    origin = excluded.origin,
-                    source_machine_id = excluded.source_machine_id,
-                    updated_at = excluded.updated_at
                 """,
                 (
                     record.tenant_id,

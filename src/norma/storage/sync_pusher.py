@@ -73,12 +73,9 @@ class SQLiteReplicaSink:
         with self._backend.transaction() as conn:
             conn.executemany(
                 """
-                INSERT INTO __norma_replica_rows(
+                INSERT OR REPLACE INTO __norma_replica_rows(
                     tenant_id, namespace, stream_id, row_key, payload_json, synced_at
                 ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(tenant_id, namespace, stream_id, row_key) DO UPDATE SET
-                    payload_json = excluded.payload_json,
-                    synced_at = excluded.synced_at
                 """,
                 payloads,
             )

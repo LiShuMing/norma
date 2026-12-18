@@ -87,17 +87,10 @@ class SQLiteSyncStateStore:
         with self._backend.transaction() as conn:
             conn.execute(
                 f"""
-                INSERT INTO {_SYNC_STATE_TABLE}(
+                INSERT OR REPLACE INTO {_SYNC_STATE_TABLE}(
                     tenant_id, namespace, stream_id, source_machine_id,
                     cursor, content_hash, rows_synced, metadata_json, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(tenant_id, namespace, stream_id) DO UPDATE SET
-                    source_machine_id = excluded.source_machine_id,
-                    cursor = excluded.cursor,
-                    content_hash = excluded.content_hash,
-                    rows_synced = excluded.rows_synced,
-                    metadata_json = excluded.metadata_json,
-                    updated_at = excluded.updated_at
                 """,
                 (
                     watermark.tenant_id,

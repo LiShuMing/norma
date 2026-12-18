@@ -22,3 +22,7 @@ All notable changes to `norma` are documented here. This project adheres to
 - Phase 3: Optional `PostgresBackend` (`PostgresConfig`, `build_pg_schema_ddl`, lazy
   `psycopg_pool` loading, RLS tenant scoping) and watermark-based `WatermarkReplicaPusher`
   with `SQLiteReplicaSink` for zero-noop-write local-to-remote replication.
+- Ecosystem & Performance Upgrade: Adopted `httpx`, `pydantic` v2, and `opentelemetry-api`
+  as core dependencies; added `AsyncChatClient`, `AsyncEmbeddingClient`, `AnthropicProvider`,
+  `complete_structured` with auto-repair retries, `CostEstimator`, CJK bigram FTS5 mode,
+  optional `numpy` SIMD batch vector scoring, and `jsonschema` Draft 2020-12 contract tests.

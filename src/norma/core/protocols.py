@@ -186,3 +186,28 @@ class EmbeddingProvider(Protocol):
     provider_name: str
 
     def embed(self, texts: Sequence[str], *, model: str) -> EmbeddingResponse: ...
+
+
+@runtime_checkable
+class AsyncChatProvider(Protocol):
+    """Async low-level chat completion provider."""
+
+    provider_name: str
+
+    async def complete(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        model: str,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> ChatResponse: ...
+
+
+@runtime_checkable
+class AsyncEmbeddingProvider(Protocol):
+    """Async low-level embedding generation provider."""
+
+    provider_name: str
+
+    async def embed(self, texts: Sequence[str], *, model: str) -> EmbeddingResponse: ...

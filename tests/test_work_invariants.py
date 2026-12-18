@@ -102,6 +102,42 @@ class TestWorkInvariants(unittest.TestCase):
             # Parent deduplication ensures doc-a appears once even with 2 matching chunks.
             self.assertEqual([h.doc_id for h in hits].count("doc-a"), 1)
 
+    def test_cjk_bigram_phrase_precision_avoids_scattered_false_positives(self) -> None:
+        with SQLiteBackend(":memory:") as db:
+            fts = SQLiteFullTextBackend(db)
+            fts.upsert_document(
+                FullTextDocument(doc_id="exact", body="增量物化视图支持高效增量刷新")
+            )
+            fts.upsert_document(
+                FullTextDocument(
+                    doc_id="scattered",
+                    body="性能增高了，质量很好，物理磁盘优化完毕",
+                )
+            )
+            hits = fts.search("增量物化", limit=5)
+            self.assertEqual([h.doc_id for h in hits], ["exact"])
+
+    def test_vector_numpy_and_python_scoring_parity(self) -> None:
+        with SQLiteBackend(":memory:") as db:
+            vec_py = SQLiteVectorBackend(db, prefer_numpy=False)
+            gen = vec_py.create_generation(model_id="m1", dimension=3)
+            vec_py.upsert_vectors(
+                gen.generation_id,
+                [
+                    VectorRecord(record_id="a", values=(1.0, 0.0, 0.0)),
+                    VectorRecord(record_id="b", values=(0.7, 0.7, 0.0)),
+                    VectorRecord(record_id="c", values=(0.0, 1.0, 0.0)),
+                ],
+            )
+            vec_py.activate_generation(gen.generation_id)
+            py_hits = vec_py.search((0.9, 0.1, 0.0), model_id="m1", limit=3)
+
+            vec_fast = SQLiteVectorBackend(db, prefer_numpy=True)
+            fast_hits = vec_fast.search((0.9, 0.1, 0.0), model_id="m1", limit=3)
+            self.assertEqual([h.record_id for h in py_hits], [h.record_id for h in fast_hits])
+            for h1, h2 in zip(py_hits, fast_hits, strict=True):
+                self.assertAlmostEqual(h1.score, h2.score, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

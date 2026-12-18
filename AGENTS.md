@@ -13,10 +13,11 @@ commit, amend, and push. Re-read [RULES.md](RULES.md) before any Git write opera
 1. **Zero business coupling**: `norma` is a standalone, domain-agnostic storage and agent
    infrastructure library. Never import, mention, or hardcode downstream application repos,
    product names, or business schemas inside `src/`, `contracts/`, or `tests/`.
-2. **Zero-dependency microkernel**: `norma.core` and `norma.testing` must import only Python
-   3.11+ standard library modules. Optional drivers (`sqlite-vec`, `psycopg`, `pgvector`,
-   `httpx`, `opentelemetry`, `mcp`) live behind optional `pyproject.toml` extras and lazy
-   imports.
+2. **Pragmatic, high-leverage dependencies**: Build on proven, lightweight Python ecosystem
+   libraries (`pydantic` v2, `httpx`, `opentelemetry-api`) rather than reimplementing HTTP
+   pooling, structured validation, or tracing from scratch. Heavy or deployment-specific
+   drivers (`numpy`, `sqlite-vec`, `psycopg`, `pgvector`, `mcp`) live behind optional
+   `pyproject.toml` extras and lazy imports so single-node consumers stay lean.
 3. **Explicit capabilities & fail-closed behavior**: Backends declare `StorageCapabilities`.
    Unsupported operations or mismatched vector model/dimension fingerprints must raise typed
    errors (`NormaError` subclasses) instead of silently degrading or returning corrupt data.

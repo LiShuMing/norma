@@ -64,12 +64,8 @@ class SQLiteLLMCache:
         with self._backend.transaction() as conn:
             conn.execute(
                 f"""
-                INSERT INTO {_CACHE_TABLE}(cache_key, kind, value_json, created_epoch)
+                INSERT OR REPLACE INTO {_CACHE_TABLE}(cache_key, kind, value_json, created_epoch)
                 VALUES (?, ?, ?, ?)
-                ON CONFLICT(cache_key) DO UPDATE SET
-                    kind = excluded.kind,
-                    value_json = excluded.value_json,
-                    created_epoch = excluded.created_epoch
                 """,
                 (cache_key, kind, encoded, time.time()),
             )
