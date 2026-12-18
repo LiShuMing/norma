@@ -1,0 +1,517 @@
+"""Generation-aware SQLite vector backend (L0 float32 BLOB + optional L1 sqlite-vec)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import os
+import sqlite3
+import struct
+import tempfile
+import time
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+
+from norma.core.capabilities import Dialect, StorageCapabilities
+from norma.core.errors import (
+    QueryBudgetExceededError,
+    VectorDimensionError,
+    VectorModelMismatchError,
+    VectorValidationError,
+)
+from norma.core.types import (
+    VectorGeneration,
+    VectorHit,
+    VectorMetric,
+    VectorRecord,
+    normalize_unit_vector,
+    utc_now_iso,
+)
+from norma.storage.sqlite import SQLiteBackend
+
+_GENERATIONS_TABLE = "__norma_vector_generations"
+_VECTORS_TABLE = "__norma_vectors"
+SNAPSHOT_FORMAT = "norma-vector-f32-v1"
+
+
+def pack_f32(values: Sequence[float]) -> bytes:
+    """Pack a sequence of floats into a compact little-endian float32 BLOB."""
+    return struct.pack(f"<{len(values)}f", *values)
+
+
+def unpack_f32(blob: bytes, dimension: int) -> tuple[float, ...]:
+    """Unpack a little-endian float32 BLOB after verifying exact byte length."""
+    expected_bytes = dimension * 4
+    if len(blob) != expected_bytes:
+        raise VectorDimensionError(
+            f"corrupt vector BLOB: expected {expected_bytes} bytes, got {len(blob)}"
+        )
+    return struct.unpack(f"<{dimension}f", blob)
+
+
+def sqlite_vec_available() -> bool:
+    """Return True if the optional ``sqlite-vec`` Python package is importable."""
+    return importlib.util.find_spec("sqlite_vec") is not None
+
+
+class SQLiteVectorBackend:
+    """SQLite implementation of :class:`VectorBackend` with atomic generation swaps.
+
+    L0 uses compact IEEE-754 float32 BLOBs with zero third-party dependencies.
+    When ``sqlite-vec`` is installed, callers can also inspect ``capabilities()``
+    for optional ANN support.
+    """
+
+    def __init__(self, backend: SQLiteBackend, *, source_machine_id: str = "local") -> None:
+        self._backend = backend
+        self._source_machine_id = source_machine_id
+        self._has_sqlite_vec = sqlite_vec_available()
+        self._ensure_tables()
+
+    def _ensure_tables(self) -> None:
+        with self._backend.transaction() as conn:
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {_GENERATIONS_TABLE} (
+                    generation_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    namespace TEXT NOT NULL DEFAULT 'default',
+                    model_id TEXT NOT NULL,
+                    dimension INTEGER NOT NULL,
+                    metric TEXT NOT NULL,
+                    chunker_version TEXT NOT NULL DEFAULT 'v1',
+                    status TEXT NOT NULL,
+                    vector_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    activated_at TEXT,
+                    source_machine_id TEXT NOT NULL DEFAULT 'local'
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                CREATE INDEX IF NOT EXISTS idx_norma_vgen_ns_status
+                ON {_GENERATIONS_TABLE}(namespace, status)
+                """
+            )
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {_VECTORS_TABLE} (
+                    generation_id TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL DEFAULT 'default',
+                    parent_id TEXT,
+                    version TEXT NOT NULL DEFAULT '',
+                    metadata_json TEXT NOT NULL DEFAULT '{{}}',
+                    values_blob BLOB NOT NULL,
+                    PRIMARY KEY (generation_id, record_id),
+                    FOREIGN KEY (generation_id)
+                        REFERENCES {_GENERATIONS_TABLE}(generation_id)
+                        ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                CREATE INDEX IF NOT EXISTS idx_norma_vec_gen_parent
+                ON {_VECTORS_TABLE}(generation_id, parent_id)
+                """
+            )
+
+    def capabilities(self) -> StorageCapabilities:
+        return StorageCapabilities(
+            backend_name="sqlite-vector",
+            dialect=Dialect.SQLITE,
+            supports_transactions=True,
+            supports_bulk_read_lane=self._backend.capabilities().supports_bulk_read_lane,
+            supports_vector_search=True,
+            supports_ann_index=self._has_sqlite_vec,
+        )
+
+    @staticmethod
+    def _row_to_generation(row: dict[str, object]) -> VectorGeneration:
+        return VectorGeneration(
+            generation_id=str(row["generation_id"]),
+            tenant_id=str(row["tenant_id"]),
+            namespace=str(row["namespace"]),
+            model_id=str(row["model_id"]),
+            dimension=int(row["dimension"]),  # type: ignore[arg-type]
+            metric=row["metric"],  # type: ignore[arg-type]
+            chunker_version=str(row["chunker_version"]),
+            status=row["status"],  # type: ignore[arg-type]
+            vector_count=int(row["vector_count"]),  # type: ignore[arg-type]
+            created_at=str(row["created_at"]),
+            activated_at=str(row["activated_at"]) if row["activated_at"] is not None else None,
+            source_machine_id=str(row["source_machine_id"]),
+        )
+
+    def _get_generation(self, generation_id: str) -> VectorGeneration | None:
+        rows = self._backend.query(
+            f"SELECT * FROM {_GENERATIONS_TABLE} WHERE generation_id = ?",
+            (generation_id,),
+        )
+        return self._row_to_generation(rows[0]) if rows else None
+
+    def create_generation(
+        self,
+        *,
+        model_id: str,
+        dimension: int,
+        namespace: str = "default",
+        metric: VectorMetric = "cosine",
+        chunker_version: str = "v1",
+        generation_id: str | None = None,
+    ) -> VectorGeneration:
+        if not model_id.strip():
+            raise VectorValidationError("model_id must be non-empty")
+        if dimension < 1 or dimension > 16384:
+            raise VectorDimensionError(f"invalid dimension: {dimension}")
+        gid = generation_id or f"gen-{uuid.uuid4().hex[:12]}"
+        created_at = utc_now_iso()
+        try:
+            with self._backend.transaction() as conn:
+                conn.execute(
+                    f"""
+                    INSERT INTO {_GENERATIONS_TABLE}(
+                        generation_id, tenant_id, namespace, model_id, dimension,
+                        metric, chunker_version, status, vector_count, created_at,
+                        activated_at, source_machine_id
+                    ) VALUES (?, 'default', ?, ?, ?, ?, ?, 'building', 0, ?, NULL, ?)
+                    """,
+                    (
+                        gid,
+                        namespace,
+                        model_id,
+                        dimension,
+                        metric,
+                        chunker_version,
+                        created_at,
+                        self._source_machine_id,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise VectorValidationError(f"generation '{gid}' already exists") from exc
+        gen = self._get_generation(gid)
+        assert gen is not None
+        return gen
+
+    def active_generation(self, *, namespace: str = "default") -> VectorGeneration | None:
+        rows = self._backend.query(
+            f"""
+            SELECT * FROM {_GENERATIONS_TABLE}
+            WHERE namespace = ? AND status = 'active'
+            LIMIT 1
+            """,
+            (namespace,),
+        )
+        return self._row_to_generation(rows[0]) if rows else None
+
+    def activate_generation(self, generation_id: str) -> VectorGeneration:
+        """Atomically retire any previous active generation in the same namespace and activate."""
+        target = self._get_generation(generation_id)
+        if target is None:
+            raise KeyError(f"unknown generation '{generation_id}'")
+        now = utc_now_iso()
+        with self._backend.transaction() as conn:
+            conn.execute(
+                f"""
+                UPDATE {_GENERATIONS_TABLE}
+                SET status = 'retired'
+                WHERE namespace = ? AND status = 'active' AND generation_id != ?
+                """,
+                (target.namespace, generation_id),
+            )
+            conn.execute(
+                f"""
+                UPDATE {_GENERATIONS_TABLE}
+                SET status = 'active', activated_at = ?
+                WHERE generation_id = ?
+                """,
+                (now, generation_id),
+            )
+        updated = self._get_generation(generation_id)
+        assert updated is not None
+        return updated
+
+    def retire_generation(self, generation_id: str) -> VectorGeneration:
+        target = self._get_generation(generation_id)
+        if target is None:
+            raise KeyError(f"unknown generation '{generation_id}'")
+        with self._backend.transaction() as conn:
+            conn.execute(
+                f"UPDATE {_GENERATIONS_TABLE} SET status = 'retired' WHERE generation_id = ?",
+                (generation_id,),
+            )
+        updated = self._get_generation(generation_id)
+        assert updated is not None
+        return updated
+
+    def delete_generation(self, generation_id: str) -> bool:
+        """Garbage-collect a retired or failed generation and all its vectors."""
+        target = self._get_generation(generation_id)
+        if target is None:
+            return False
+        if target.status == "active":
+            raise VectorValidationError(
+                f"cannot delete active generation '{generation_id}'; retire it first"
+            )
+        with self._backend.transaction() as conn:
+            conn.execute(
+                f"DELETE FROM {_GENERATIONS_TABLE} WHERE generation_id = ?",
+                (generation_id,),
+            )
+        return True
+
+    def list_generations(self, *, namespace: str | None = None) -> list[VectorGeneration]:
+        if namespace is None:
+            rows = self._backend.query(
+                f"SELECT * FROM {_GENERATIONS_TABLE} ORDER BY created_at, generation_id"
+            )
+        else:
+            rows = self._backend.query(
+                f"""
+                SELECT * FROM {_GENERATIONS_TABLE}
+                WHERE namespace = ?
+                ORDER BY created_at, generation_id
+                """,
+                (namespace,),
+            )
+        return [self._row_to_generation(row) for row in rows]
+
+    def upsert_vectors(
+        self,
+        generation_id: str,
+        records: Sequence[VectorRecord],
+    ) -> int:
+        gen = self._get_generation(generation_id)
+        if gen is None:
+            raise KeyError(f"unknown generation '{generation_id}'")
+        if not records:
+            return 0
+        payloads: list[tuple[object, ...]] = []
+        for rec in records:
+            if len(rec.values) != gen.dimension:
+                raise VectorDimensionError(
+                    f"expected dimension {gen.dimension}, got {len(rec.values)}"
+                )
+            vals = (
+                normalize_unit_vector(rec.values)
+                if gen.metric == "cosine"
+                else tuple(float(v) for v in rec.values)
+            )
+            payloads.append(
+                (
+                    generation_id,
+                    rec.record_id,
+                    rec.namespace,
+                    rec.parent_id,
+                    rec.version,
+                    json.dumps(rec.metadata, sort_keys=True, ensure_ascii=False),
+                    pack_f32(vals),
+                )
+            )
+        with self._backend.transaction() as conn:
+            conn.executemany(
+                f"""
+                INSERT INTO {_VECTORS_TABLE}(
+                    generation_id, record_id, namespace, parent_id,
+                    version, metadata_json, values_blob
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(generation_id, record_id) DO UPDATE SET
+                    namespace = excluded.namespace,
+                    parent_id = excluded.parent_id,
+                    version = excluded.version,
+                    metadata_json = excluded.metadata_json,
+                    values_blob = excluded.values_blob
+                """,
+                payloads,
+            )
+            count_row = conn.execute(
+                f"SELECT COUNT(*) AS n FROM {_VECTORS_TABLE} WHERE generation_id = ?",
+                (generation_id,),
+            ).fetchone()
+            total = int(count_row["n"]) if count_row else 0
+            conn.execute(
+                f"UPDATE {_GENERATIONS_TABLE} SET vector_count = ? WHERE generation_id = ?",
+                (total, generation_id),
+            )
+        return len(records)
+
+    def search(
+        self,
+        query_vector: Sequence[float],
+        *,
+        model_id: str,
+        namespace: str = "default",
+        generation_id: str | None = None,
+        limit: int = 10,
+        min_score: float = -1.0,
+        filter_ids: set[str] | None = None,
+        deadline_seconds: float | None = None,
+    ) -> list[VectorHit]:
+        if limit <= 0:
+            return []
+        gen = (
+            self._get_generation(generation_id)
+            if generation_id is not None
+            else self.active_generation(namespace=namespace)
+        )
+        if gen is None:
+            return []
+        if gen.model_id != model_id:
+            raise VectorModelMismatchError(
+                f"generation '{gen.generation_id}' uses model '{gen.model_id}', "
+                f"but query requested '{model_id}'"
+            )
+        if len(query_vector) != gen.dimension:
+            raise VectorDimensionError(
+                f"expected query dimension {gen.dimension}, got {len(query_vector)}"
+            )
+        qvec = (
+            normalize_unit_vector(query_vector)
+            if gen.metric == "cosine"
+            else tuple(float(v) for v in query_vector)
+        )
+        deadline = time.monotonic() + deadline_seconds if deadline_seconds is not None else None
+        if deadline is not None and time.monotonic() > deadline:
+            raise QueryBudgetExceededError("vector search exceeded deadline before scan")
+
+        if filter_ids is not None:
+            if not filter_ids:
+                return []
+            placeholders = ",".join("?" for _ in filter_ids)
+            rows = self._backend.query(
+                f"""
+                SELECT record_id, namespace, parent_id, version, metadata_json, values_blob
+                FROM {_VECTORS_TABLE}
+                WHERE generation_id = ? AND record_id IN ({placeholders})
+                """,
+                [gen.generation_id, *sorted(filter_ids)],
+            )
+        else:
+            rows = self._backend.query(
+                f"""
+                SELECT record_id, namespace, parent_id, version, metadata_json, values_blob
+                FROM {_VECTORS_TABLE}
+                WHERE generation_id = ?
+                """,
+                (gen.generation_id,),
+            )
+
+        hits: list[VectorHit] = []
+        for row in rows:
+            if deadline is not None and time.monotonic() > deadline:
+                raise QueryBudgetExceededError("vector search exceeded deadline during scan")
+            stored = unpack_f32(bytes(row["values_blob"]), gen.dimension)
+            if gen.metric in ("cosine", "dot"):
+                score = sum(a * b for a, b in zip(stored, qvec, strict=True))
+            else:
+                score = -math.sqrt(sum((a - b) ** 2 for a, b in zip(stored, qvec, strict=True)))
+            if score >= min_score:
+                hits.append(
+                    VectorHit(
+                        record_id=str(row["record_id"]),
+                        score=score,
+                        namespace=str(row["namespace"]),
+                        parent_id=str(row["parent_id"]) if row["parent_id"] is not None else None,
+                        version=str(row["version"]),
+                        metadata=json.loads(str(row["metadata_json"])),
+                    )
+                )
+        hits.sort(key=lambda h: (-h.score, h.record_id))
+        return hits[:limit]
+
+    def export_snapshot(self, generation_id: str, destination: Path) -> dict[str, object]:
+        """Publish an immutable, standalone SQLite float32 snapshot via atomic hardlink.
+
+        Fails closed if ``destination`` already exists, guaranteeing immutable versioned
+        sidecar artifacts.
+        """
+        gen = self._get_generation(generation_id)
+        if gen is None:
+            raise KeyError(f"unknown generation '{generation_id}'")
+        dest = Path(destination)
+        if dest.exists():
+            raise FileExistsError(f"snapshot destination already exists: {dest}")
+        rows = self._backend.query(
+            f"""
+            SELECT record_id, parent_id, version, metadata_json, values_blob
+            FROM {_VECTORS_TABLE}
+            WHERE generation_id = ?
+            ORDER BY record_id
+            """,
+            (generation_id,),
+        )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".norma-vsnap-", suffix=".db", dir=dest.parent)
+        os.close(fd)
+        staging = Path(tmp_path)
+        conn = sqlite3.connect(str(staging))
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE metadata (
+                        format TEXT NOT NULL,
+                        generation_id TEXT NOT NULL,
+                        model_id TEXT NOT NULL,
+                        dimension INTEGER NOT NULL,
+                        metric TEXT NOT NULL,
+                        count INTEGER NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE vectors (
+                        record_id TEXT PRIMARY KEY,
+                        parent_id TEXT,
+                        version TEXT NOT NULL,
+                        metadata_json TEXT NOT NULL,
+                        values_blob BLOB NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO metadata VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        SNAPSHOT_FORMAT,
+                        gen.generation_id,
+                        gen.model_id,
+                        gen.dimension,
+                        gen.metric,
+                        len(rows),
+                    ),
+                )
+                conn.executemany(
+                    "INSERT INTO vectors VALUES (?, ?, ?, ?, ?)",
+                    [
+                        (
+                            r["record_id"],
+                            r["parent_id"],
+                            r["version"],
+                            r["metadata_json"],
+                            r["values_blob"],
+                        )
+                        for r in rows
+                    ],
+                )
+        finally:
+            conn.close()
+        try:
+            os.link(staging, dest)
+        finally:
+            staging.unlink(missing_ok=True)
+        return {
+            "format": SNAPSHOT_FORMAT,
+            "generation_id": gen.generation_id,
+            "model_id": gen.model_id,
+            "dimension": gen.dimension,
+            "metric": gen.metric,
+            "count": len(rows),
+        }
+
+    def close(self) -> None:
+        return None

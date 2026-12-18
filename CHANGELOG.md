@@ -10,3 +10,8 @@ All notable changes to `norma` are documented here. This project adheres to
   cross-language JSON Schemas (`contracts/`), zero-dependency microkernel (`norma.core`),
   reusable TCK contract suites & independent in-memory fakes (`norma.testing`), and
   public API surface snapshot gate (`tests/test_api_surface.py`).
+- Phase 1: Production `SQLiteBackend` (WAL, serialized writer, reader pool, `BulkReadLane`,
+  `atomic_rebuild`), `MigrationRunner` & `ensure_additive_columns`, `SQLiteSyncStateStore`,
+  Guarded `SQLiteFullTextBackend` (+CJK normalization), Generation-aware `SQLiteVectorBackend`
+  (L0 float32 BLOB, optional `sqlite-vec` detection, immutable snapshot publisher),
+  `HybridRetriever` (RRF), SQLite TCK suite, and deterministic work-invariant tests.
