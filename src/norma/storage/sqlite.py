@@ -47,15 +47,19 @@ def configure_sqlite_connection(
     *,
     query_only: bool = False,
     busy_timeout_ms: int | None = None,
+    set_row_factory: bool = True,
 ) -> sqlite3.Connection:
     """Apply Norma's production SQLite PRAGMAs to an existing ``sqlite3.Connection``.
 
     Useful when incrementally migrating legacy callers that still pass raw
     ``sqlite3.Connection`` handles before adopting :class:`SQLiteBackend`.
+    Pass ``set_row_factory=False`` inside SQLAlchemy DBAPI ``connect`` listeners so
+    SQLAlchemy's tuple row handling remains intact.
     """
     cfg = config or SQLiteConfig(path=":memory:")
     timeout = cfg.busy_timeout_ms if busy_timeout_ms is None else busy_timeout_ms
-    conn.row_factory = sqlite3.Row
+    if set_row_factory:
+        conn.row_factory = sqlite3.Row
     conn.execute(f"PRAGMA busy_timeout = {int(timeout)}")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA temp_store = MEMORY")
