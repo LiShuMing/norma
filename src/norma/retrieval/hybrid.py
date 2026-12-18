@@ -2,11 +2,70 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
 from norma.core.protocols import FullTextBackend, VectorBackend
 from norma.core.types import FullTextHit, HybridHit, VectorHit
+
+
+@dataclass(frozen=True, slots=True)
+class FusedChannelHit:
+    """Single item fused across N independent ranked channels via weighted RRF."""
+
+    doc_id: str
+    score: float
+    channel_ranks: dict[str, int] = field(default_factory=dict)
+    channel_contributions: dict[str, float] = field(default_factory=dict)
+
+
+def fuse_channels(
+    channels: Mapping[str, Sequence[str]],
+    *,
+    weights: Mapping[str, float] | None = None,
+    rrf_k: int = 60,
+    limit: int | None = None,
+) -> list[FusedChannelHit]:
+    """Fuse N ranked ID lists using weighted Reciprocal Rank Fusion.
+
+    Each ID votes at most once per channel (first occurrence wins). Channel weights
+    default to ``1.0`` and must be finite and non-negative. Ties break deterministically
+    by ``doc_id`` ascending.
+    """
+    if isinstance(rrf_k, bool) or not isinstance(rrf_k, int) or rrf_k < 1:
+        raise ValueError("rrf_k must be a positive integer")
+    if limit is not None and limit <= 0:
+        return []
+
+    resolved_weights = dict(weights or {})
+    scores: dict[str, float] = {}
+    ranks_map: dict[str, dict[str, int]] = {}
+    contrib_map: dict[str, dict[str, float]] = {}
+
+    for channel_name, raw_ids in channels.items():
+        weight = float(resolved_weights.get(channel_name, 1.0))
+        if not math.isfinite(weight) or weight < 0.0:
+            raise ValueError(f"invalid weight for channel '{channel_name}': {weight!r}")
+        if weight == 0.0:
+            continue
+        for rank, doc_id in enumerate(dict.fromkeys(raw_ids), start=1):
+            contribution = weight / (rrf_k + rank)
+            scores[doc_id] = scores.get(doc_id, 0.0) + contribution
+            ranks_map.setdefault(doc_id, {})[channel_name] = rank
+            contrib_map.setdefault(doc_id, {})[channel_name] = contribution
+
+    fused = [
+        FusedChannelHit(
+            doc_id=doc_id,
+            score=total_score,
+            channel_ranks=ranks_map[doc_id],
+            channel_contributions=contrib_map[doc_id],
+        )
+        for doc_id, total_score in scores.items()
+    ]
+    fused.sort(key=lambda hit: (-hit.score, hit.doc_id))
+    return fused[:limit] if limit is not None else fused
 
 
 @dataclass(frozen=True, slots=True)

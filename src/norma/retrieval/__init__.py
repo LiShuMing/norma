@@ -5,7 +5,20 @@ from norma.retrieval.fts import (
     build_guarded_fts_query,
     normalize_cjk_for_fts,
 )
-from norma.retrieval.hybrid import HybridConfig, HybridRetriever, reciprocal_rank_fusion
+from norma.retrieval.hybrid import (
+    FusedChannelHit,
+    HybridConfig,
+    HybridRetriever,
+    fuse_channels,
+    reciprocal_rank_fusion,
+)
+from norma.retrieval.rerank import (
+    GuardedReranker,
+    RerankCandidate,
+    Reranker,
+    RerankOutcome,
+    RerankResult,
+)
 from norma.retrieval.vector import (
     SNAPSHOT_FORMAT,
     SQLiteVectorBackend,
@@ -16,12 +29,19 @@ from norma.retrieval.vector import (
 )
 
 __all__ = [
+    "FusedChannelHit",
+    "GuardedReranker",
     "HybridConfig",
     "HybridRetriever",
+    "RerankCandidate",
+    "RerankOutcome",
+    "RerankResult",
+    "Reranker",
     "SNAPSHOT_FORMAT",
     "SQLiteFullTextBackend",
     "SQLiteVectorBackend",
     "build_guarded_fts_query",
+    "fuse_channels",
     "normalize_cjk_for_fts",
     "numpy_available",
     "pack_f32",
