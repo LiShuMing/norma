@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://norma.local/contracts/recall-record-v1.schema.json",
+  "title": "RecallRecordV1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "record_id",
+    "namespace",
+    "content",
+    "evidence_refs",
+    "created_at",
+    "updated_at"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "record_id": { "type": "string", "minLength": 1 },
+    "tenant_id": { "type": "string", "minLength": 1, "default": "default" },
+    "namespace": { "type": "string", "minLength": 1, "default": "default" },
+    "kind": { "type": "string", "minLength": 1, "default": "fact" },
+    "content": { "type": "string", "minLength": 1 },
+    "evidence_refs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
+    "metadata": { "type": "object", "default": {} },
+    "tombstone": { "type": "boolean", "default": false },
+    "origin": { "type": "string", "minLength": 1, "default": "local" },
+    "source_machine_id": { "type": "string", "minLength": 1, "default": "local" },
+    "created_at": { "type": "string", "format": "date-time" },
+    "updated_at": { "type": "string", "format": "date-time" }
+  }
+}

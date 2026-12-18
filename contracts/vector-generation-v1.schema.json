@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://norma.local/contracts/vector-generation-v1.schema.json",
+  "title": "VectorGenerationV1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "generation_id",
+    "namespace",
+    "model_id",
+    "dimension",
+    "metric",
+    "status",
+    "created_at"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "generation_id": { "type": "string", "minLength": 1 },
+    "tenant_id": { "type": "string", "minLength": 1, "default": "default" },
+    "namespace": { "type": "string", "minLength": 1, "default": "default" },
+    "model_id": { "type": "string", "minLength": 1 },
+    "dimension": { "type": "integer", "minimum": 1, "maximum": 16384 },
+    "metric": { "type": "string", "enum": ["cosine", "dot", "l2"] },
+    "chunker_version": { "type": "string", "default": "v1" },
+    "status": { "type": "string", "enum": ["building", "active", "retired", "failed"] },
+    "vector_count": { "type": "integer", "minimum": 0, "default": 0 },
+    "created_at": { "type": "string", "format": "date-time" },
+    "activated_at": { "type": ["string", "null"], "format": "date-time" },
+    "source_machine_id": { "type": "string", "minLength": 1, "default": "local" }
+  }
+}
