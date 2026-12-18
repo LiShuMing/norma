@@ -41,15 +41,22 @@ def _detect_fts5(conn: sqlite3.Connection) -> bool:
     return "ENABLE_FTS5" in options
 
 
-def _configure_connection(
+def configure_sqlite_connection(
     conn: sqlite3.Connection,
-    cfg: SQLiteConfig,
+    config: SQLiteConfig | None = None,
     *,
-    query_only: bool,
-    busy_timeout_ms: int,
-) -> None:
+    query_only: bool = False,
+    busy_timeout_ms: int | None = None,
+) -> sqlite3.Connection:
+    """Apply Norma's production SQLite PRAGMAs to an existing ``sqlite3.Connection``.
+
+    Useful when incrementally migrating legacy callers that still pass raw
+    ``sqlite3.Connection`` handles before adopting :class:`SQLiteBackend`.
+    """
+    cfg = config or SQLiteConfig(path=":memory:")
+    timeout = cfg.busy_timeout_ms if busy_timeout_ms is None else busy_timeout_ms
     conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+    conn.execute(f"PRAGMA busy_timeout = {int(timeout)}")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA temp_store = MEMORY")
     if cfg.cache_size_kb > 0:
@@ -59,6 +66,7 @@ def _configure_connection(
         conn.execute(f"PRAGMA synchronous = {cfg.synchronous}")
     if query_only:
         conn.execute("PRAGMA query_only = ON")
+    return conn
 
 
 class SQLiteBackend:
@@ -133,7 +141,7 @@ class SQLiteBackend:
                 check_same_thread=False,
                 isolation_level=None,
             )
-        _configure_connection(
+        configure_sqlite_connection(
             conn,
             self._config,
             query_only=read_only,
@@ -279,7 +287,7 @@ class SQLiteBackend:
         staging = Path(tmp_name)
         staging_conn = sqlite3.connect(str(staging), isolation_level=None)
         try:
-            _configure_connection(
+            configure_sqlite_connection(
                 staging_conn,
                 self._config,
                 query_only=False,
