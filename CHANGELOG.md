@@ -15,3 +15,7 @@ All notable changes to `norma` are documented here. This project adheres to
   Guarded `SQLiteFullTextBackend` (+CJK normalization), Generation-aware `SQLiteVectorBackend`
   (L0 float32 BLOB, optional `sqlite-vec` detection, immutable snapshot publisher),
   `HybridRetriever` (RRF), SQLite TCK suite, and deterministic work-invariant tests.
+- Phase 2: Agent interaction layer — `norma.llm` (`ChatClient`, `EmbeddingClient`,
+  `OpenAICompatibleProvider`, `SQLiteLLMCache`, `SQLiteUsageLedger`), `norma.memory`
+  (`SQLiteRecallStore` with provenance enforcement, `SQLiteCheckpointStore`), and
+  `norma.runtime` (`trace_span`, `BoundedPoller`, `MCPGuardrail`).
