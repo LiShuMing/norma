@@ -12,6 +12,7 @@ from typing import Any
 
 from norma.core.capabilities import Dialect, StorageCapabilities
 from norma.core.errors import (
+    NormaError,
     QueryBudgetExceededError,
     VectorDimensionError,
     VectorModelMismatchError,
@@ -614,6 +615,42 @@ class PgVectorBackend:
                 )
         hits.sort(key=lambda h: (-h.score, h.record_id))
         return hits[:limit]
+
+    def create_hnsw_index(
+        self,
+        index_name: str | None = None,
+        *,
+        metric: VectorMetric = "cosine",
+        m: int = 16,
+        ef_construction: int = 64,
+        concurrently: bool = False,
+    ) -> str:
+        """Create an HNSW ANN index on the pgvector ``embedding`` column.
+
+        Fails closed when ``pgvector`` is disabled or unavailable on the server.
+        """
+        if not self._enable_pgvector:
+            raise NormaError("cannot create HNSW index: pgvector extension is not enabled")
+        if m < 2 or ef_construction < 4:
+            raise ValueError("HNSW requires m >= 2 and ef_construction >= 4")
+        ops_map: dict[VectorMetric, str] = {
+            "cosine": "vector_cosine_ops",
+            "dot": "vector_ip_ops",
+            "l2": "vector_l2_ops",
+        }
+        if metric not in ops_map:
+            raise ValueError(f"unsupported HNSW metric: {metric!r}")
+        idx = _validate_schema_name(index_name or f"idx_norma_vec_hnsw_{metric}")
+        conc = "CONCURRENTLY " if concurrently else ""
+        self._backend.execute(
+            f"""
+            CREATE INDEX {conc}IF NOT EXISTS {idx}
+            ON {self._vec_table}
+            USING hnsw (embedding {ops_map[metric]})
+            WITH (m = {int(m)}, ef_construction = {int(ef_construction)})
+            """
+        )
+        return idx
 
     def close(self) -> None:
         return None

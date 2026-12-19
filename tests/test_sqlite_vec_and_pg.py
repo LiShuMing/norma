@@ -225,6 +225,40 @@ class TestPostgresAdaptersAndSqliteVec(unittest.TestCase):
             self.assertEqual([h.record_id for h in hits], ["a", "c"])
             self.assertGreater(hits[0].score, hits[1].score)
 
+    def test_sqlite_backup_to_sha256_text_and_pg_hnsw_index(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from norma.blobs import sha256_bytes, sha256_text
+        from norma.core import NormaError
+        from norma.storage import SQLiteConfig
+
+        self.assertEqual(sha256_text("hello"), sha256_bytes(b"hello"))
+
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / "live.db"
+            dst_path = Path(td) / "backups" / "snap.db"
+            with SQLiteBackend(src_path) as db:
+                db.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)")
+                db.execute("INSERT INTO kv VALUES('a', '1')")
+                out = db.backup_to(dst_path)
+            self.assertEqual(out, dst_path.resolve())
+            with SQLiteBackend(SQLiteConfig(path=dst_path, read_only=True)) as ro:
+                self.assertEqual(ro.query("SELECT v FROM kv WHERE k = 'a'"), [{"v": "1"}])
+
+        pg = _RecordingPostgresBackend(enable_pgvector=True)
+        vec = PgVectorBackend(pg)  # type: ignore[arg-type]
+        idx = vec.create_hnsw_index(metric="cosine", m=16, ef_construction=64, concurrently=True)
+        self.assertEqual(idx, "idx_norma_vec_hnsw_cosine")
+        self.assertTrue(
+            any("USING hnsw (embedding vector_cosine_ops)" in sql for sql, _ in pg.executed)
+        )
+
+        pg_no_ext = _RecordingPostgresBackend(enable_pgvector=False)
+        vec_no_ext = PgVectorBackend(pg_no_ext)  # type: ignore[arg-type]
+        with self.assertRaises(NormaError):
+            vec_no_ext.create_hnsw_index()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -272,6 +272,29 @@ class SQLiteBackend:
             row = self._writer.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
             return (int(row[0]), int(row[1]), int(row[2])) if row else (0, 0, 0)
 
+    def backup_to(self, dest: Path | str, *, pages: int = -1) -> Path:
+        """Create a crash-safe, integrity-verified online SQLite backup at ``dest``."""
+        self._ensure_open()
+        target = Path(dest).expanduser().resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".norma-backup-", suffix=".db", dir=target.parent)
+        os.close(fd)
+        staging = Path(tmp_name)
+        dst_conn = sqlite3.connect(str(staging))
+        try:
+            with self._writer_lock:
+                self._writer.backup(dst_conn, pages=pages)
+            check = dst_conn.execute("PRAGMA integrity_check").fetchone()
+            if not check or check[0] != "ok":
+                raise NormaError(f"backup database failed integrity_check: {check!r}")
+            dst_conn.close()
+            os.replace(staging, target)
+            return target
+        except BaseException:
+            dst_conn.close()
+            staging.unlink(missing_ok=True)
+            raise
+
     def atomic_rebuild(
         self,
         populate_fn: Callable[[sqlite3.Connection], None],

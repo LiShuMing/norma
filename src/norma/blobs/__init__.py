@@ -8,6 +8,7 @@ from norma.blobs.store import (
     atomic_write_text,
     sha256_bytes,
     sha256_file,
+    sha256_text,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "canonical_json",
     "sha256_bytes",
     "sha256_file",
+    "sha256_text",
 ]

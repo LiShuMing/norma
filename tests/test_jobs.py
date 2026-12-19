@@ -137,6 +137,32 @@ class TestJobsQueueLockAndBreaker(unittest.TestCase):
         self.assertEqual(cb.call(lambda: "recovered"), "recovered")
         self.assertEqual(cb.state, "closed")
 
+    def test_circuit_breaker_async_acall_and_aguard(self) -> None:
+        import asyncio
+
+        clock = _ManualClock(0.0)
+        cb = CircuitBreaker(
+            name="async-api", failure_threshold=1, recovery_timeout_s=5.0, clock=clock
+        )
+
+        async def _fail() -> str:
+            raise RuntimeError("boom")
+
+        async def _ok() -> str:
+            return "async-ok"
+
+        async def _run() -> None:
+            with self.assertRaises(RuntimeError):
+                await cb.acall(_fail)
+            self.assertEqual(cb.state, "open")
+            with self.assertRaises(CircuitOpenError):
+                await cb.acall(_ok)
+            clock.advance(5.0)
+            self.assertEqual(await cb.acall(_ok), "async-ok")
+            self.assertEqual(cb.state, "closed")
+
+        asyncio.run(_run())
+
     @staticmethod
     def _boom() -> None:
         raise RuntimeError("upstream down")

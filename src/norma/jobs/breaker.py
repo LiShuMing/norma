@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from typing import Literal, ParamSpec, TypeVar
 
 from norma.core.errors import CircuitOpenError
@@ -131,6 +131,28 @@ class CircuitBreaker:
         """Invoke ``fn`` through the circuit breaker."""
         with self.guard():
             return fn(*args, **kwargs)
+
+    @asynccontextmanager
+    async def aguard(self) -> AsyncIterator[None]:
+        """Protect an async code block with the circuit breaker."""
+        self._before_call()
+        try:
+            yield
+        except Exception:
+            self._record_failure()
+            raise
+        else:
+            self._record_success()
+
+    async def acall(
+        self,
+        fn: Callable[P, Awaitable[R]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> R:
+        """Invoke an async coroutine function through the circuit breaker."""
+        async with self.aguard():
+            return await fn(*args, **kwargs)
 
     def reset(self) -> None:
         """Manually reset the breaker to ``closed``."""

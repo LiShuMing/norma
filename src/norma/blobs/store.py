@@ -20,6 +20,11 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def sha256_text(text: str, *, encoding: str = "utf-8") -> str:
+    """Return the lowercase hex SHA-256 digest of UTF-8 encoded ``text``."""
+    return hashlib.sha256(text.encode(encoding)).hexdigest()
+
+
 def sha256_file(path: Path | str, *, chunk_size: int = 65536) -> str:
     """Stream-hash a file on disk and return its lowercase hex SHA-256 digest."""
     hasher = hashlib.sha256()
