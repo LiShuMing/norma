@@ -26,6 +26,14 @@ class TestSecurity(unittest.TestCase):
         self.assertNotIn("topsecret", scrubbed)
         self.assertIn("https://alice:[REDACTED]@example.com/api", scrubbed)
 
+        fake_cloud_key = "LTAI" + "1234567890abcd"
+        extra_scrubbed = redactor.redact_text(
+            f"exact=my-runtime-secret key={fake_cloud_key}",
+            extra_secrets=["my-runtime-secret"],
+        )
+        self.assertNotIn("my-runtime-secret", extra_scrubbed)
+        self.assertNotIn(fake_cloud_key, extra_scrubbed)
+
         payload = {
             "user": "alice",
             "api_key": "never-leak",

@@ -27,6 +27,19 @@ class TestWeb(unittest.TestCase):
         raw = "HTTPS://Example.COM:443/docs/guide/?utm_source=x&b=2&fbclid=abc&a=1#section"
         self.assertEqual(canonicalize_url(raw), "https://example.com/docs/guide?a=1&b=2")
         self.assertEqual(canonicalize_url("https://example.com"), "https://example.com/")
+        self.assertEqual(
+            canonicalize_url(
+                "https://www.Example.COM/docs/?utm_source=x",
+                strip_www=True,
+                preserve_trailing_slash=True,
+            ),
+            "https://example.com/docs/",
+        )
+        # Bare "www." must not become an empty hostname.
+        self.assertEqual(
+            canonicalize_url("https://www./path", strip_www=True),
+            "https://www/path",
+        )
 
     def test_cached_http_fetcher_ttl_etag_revalidation_ssrf_and_size_guard(self) -> None:
         clock = _ManualClock(1000.0)

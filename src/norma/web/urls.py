@@ -25,12 +25,15 @@ def canonicalize_url(
     strip_fragments: bool = True,
     strip_tracking_params: bool = True,
     extra_drop_params: AbstractSet[str] = frozenset(),
+    strip_www: bool = False,
+    preserve_trailing_slash: bool = False,
 ) -> str:
     """Normalize an HTTP(S) URL for deduplication, provenance, and HTTP cache keys.
 
-    - Lowercases scheme and host.
+    - Lowercases scheme and host (optionally stripping leading ``www.`` when ``strip_www=True``).
     - Strips default ports (``:80`` for http, ``:443`` for https).
-    - Normalizes empty paths to ``/`` and strips redundant trailing slashes on non-root paths.
+    - Normalizes empty paths to ``/`` and strips redundant trailing slashes on non-root paths
+      unless ``preserve_trailing_slash=True``.
     - Removes common tracking query parameters (``utm_*``, ``fbclid``, ``gclid``, etc.)
       and sorts remaining parameters deterministically.
     """
@@ -43,6 +46,8 @@ def canonicalize_url(
         raise ValueError(f"invalid URL: {url!r}")
 
     host = parts.hostname.lower().rstrip(".")
+    if strip_www and host.startswith("www.") and len(host) > 4:
+        host = host[4:]
     if ":" in host:
         host = f"[{host}]"
     port = parts.port
@@ -53,7 +58,7 @@ def canonicalize_url(
         netloc = f"{userinfo}@{netloc}"
 
     path = parts.path or "/"
-    if len(path) > 1:
+    if len(path) > 1 and not preserve_trailing_slash:
         path = path.rstrip("/") or "/"
 
     drop_exact = {p.lower() for p in extra_drop_params}

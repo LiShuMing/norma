@@ -79,9 +79,14 @@ DEFAULT_REDACTION_RULES: tuple[RedactionRule, ...] = (
         replacement="[REDACTED:AWS_KEY]",
     ),
     RedactionRule(
+        name="cloud_access_key",
+        pattern=re.compile(r"\bLTAI[A-Za-z0-9]{12,}\b"),
+        replacement="[REDACTED:CLOUD_KEY]",
+    ),
+    RedactionRule(
         name="kv_secret",
         pattern=re.compile(
-            r"(?i)\b(api[_-]?key|access[_-]?token|secret[_-]?key|password|passwd)\b"
+            r"(?i)\b([A-Z0-9_]*(?:api[_-]?key|access[_-]?key|access[_-]?token|secret[_-]?key|secret|token|password|passwd))\b"
             r'(\s*[:=]\s*["\']?)([^\s"\',;}{]+)'
         ),
         replacement=r"\1\2[REDACTED]",
@@ -101,9 +106,18 @@ class Redactor:
         self._rules = tuple(rules)
         self._sensitive_keys = frozenset(k.lower() for k in sensitive_keys)
 
-    def redact_text(self, text: str) -> str:
-        """Return a copy of ``text`` with all matching secret patterns redacted."""
+    def redact_text(
+        self,
+        text: str,
+        *,
+        extra_secrets: Iterable[str] = (),
+        replacement: str = _REDACTED,
+    ) -> str:
+        """Return a copy of ``text`` with exact ``extra_secrets`` and regex patterns redacted."""
         result = text
+        for secret in extra_secrets:
+            if secret:
+                result = result.replace(secret, replacement)
         for rule in self._rules:
             result = rule.pattern.sub(rule.replacement, result)
         return result
