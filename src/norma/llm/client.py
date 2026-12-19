@@ -155,6 +155,8 @@ def _serialize_openai_message(message: ChatMessage) -> dict[str, Any]:
         out["tool_call_id"] = message.tool_call_id
     if message.tool_calls is not None:
         out["tool_calls"] = [dict(tc) for tc in message.tool_calls]
+    if message.reasoning_content is not None:
+        out["reasoning_content"] = message.reasoning_content
     return out
 
 

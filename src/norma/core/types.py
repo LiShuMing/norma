@@ -381,6 +381,7 @@ class ChatMessage:
     name: str | None = None
     tool_call_id: str | None = None
     tool_calls: Sequence[Mapping[str, Any]] | None = None
+    reasoning_content: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

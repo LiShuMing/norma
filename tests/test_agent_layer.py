@@ -367,6 +367,7 @@ class TestAgentLayer(unittest.TestCase):
                     ChatMessage(
                         role="assistant",
                         content=None,
+                        reasoning_content="step-1",
                         tool_calls=[
                             {
                                 "id": "call_1",
@@ -385,6 +386,7 @@ class TestAgentLayer(unittest.TestCase):
             msgs = captured[0]["messages"]
             assert isinstance(msgs, list)
             self.assertEqual(msgs[1]["tool_calls"][0]["id"], "call_1")
+            self.assertEqual(msgs[1]["reasoning_content"], "step-1")
             self.assertIsNone(msgs[1]["content"])
             self.assertEqual(msgs[2]["tool_call_id"], "call_1")
             self.assertEqual(msgs[2]["name"], "weather")
