@@ -5,6 +5,15 @@ All notable changes to `norma` are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
+### Added
+- PostgreSQL `PostgresFullTextBackend` (`tsvector`/`websearch_to_tsquery`), `PgVectorBackend`
+  (`pgvector` `<=>`/`<#>`/`<->` + Generation swaps), `PostgresSyncStateStore`,
+  `PostgresReplicaSink`, and live-ready `tests/tck/test_postgres_tck.py`.
+- Optional `sqlite-vec` L1 `vec0` extension loader & virtual-table KNN search path with
+  graceful fallback to `numpy-f32` / `python-f32`.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added

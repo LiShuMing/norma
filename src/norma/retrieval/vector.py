@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -13,6 +14,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 
 from norma.core.capabilities import Dialect, StorageCapabilities
@@ -62,6 +64,29 @@ def sqlite_vec_available() -> bool:
     return importlib.util.find_spec("sqlite_vec") is not None
 
 
+def vec0_table_name(generation_id: str) -> str:
+    """Return a deterministic, SQL-safe ``vec0`` virtual table name for ``generation_id``."""
+    digest = hashlib.sha256(generation_id.encode("utf-8")).hexdigest()[:16]
+    return f"__norma_vec0_{digest}"
+
+
+def _try_load_sqlite_vec(conn: sqlite3.Connection) -> bool:
+    """Load the ``sqlite-vec`` extension into ``conn`` if available and supported."""
+    if not sqlite_vec_available() or not hasattr(conn, "enable_load_extension"):
+        return False
+    try:
+        sqlite_vec = importlib.import_module("sqlite_vec")
+        conn.enable_load_extension(True)
+        try:
+            sqlite_vec.load(conn)
+        finally:
+            with suppress(sqlite3.Error, AttributeError):
+                conn.enable_load_extension(False)
+        return True
+    except Exception:
+        return False
+
+
 def _score_rows_numpy(
     rows: list[dict[str, object]],
     qvec: tuple[float, ...],
@@ -104,10 +129,14 @@ class SQLiteVectorBackend:
         *,
         source_machine_id: str = "local",
         prefer_numpy: bool = True,
+        prefer_sqlite_vec: bool = True,
     ) -> None:
         self._backend = backend
         self._source_machine_id = source_machine_id
-        self._has_sqlite_vec = sqlite_vec_available()
+        self._has_sqlite_vec = False
+        if prefer_sqlite_vec and sqlite_vec_available():
+            with self._backend.transaction() as conn:
+                self._has_sqlite_vec = _try_load_sqlite_vec(conn)
         self._use_numpy = prefer_numpy and numpy_available()
         self._ensure_tables()
 
@@ -372,6 +401,25 @@ class SQLiteVectorBackend:
                 """,
                 payloads,
             )
+            if self._has_sqlite_vec:
+                vtable = vec0_table_name(generation_id)
+                distance_metric = "cosine" if gen.metric == "cosine" else "L2"
+                conn.execute(
+                    f"""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS {vtable} USING vec0(
+                        record_id TEXT PRIMARY KEY,
+                        embedding FLOAT[{gen.dimension}] distance_metric={distance_metric}
+                    )
+                    """
+                )
+                for row_tuple in payloads:
+                    rec_id = row_tuple[1]
+                    blob = row_tuple[6]
+                    conn.execute(f"DELETE FROM {vtable} WHERE record_id = ?", (rec_id,))
+                    conn.execute(
+                        f"INSERT INTO {vtable}(record_id, embedding) VALUES (?, ?)",
+                        (rec_id, blob),
+                    )
             count_row = conn.execute(
                 f"SELECT COUNT(*) AS n FROM {_VECTORS_TABLE} WHERE generation_id = ?",
                 (generation_id,),
@@ -421,6 +469,11 @@ class SQLiteVectorBackend:
         deadline = time.monotonic() + deadline_seconds if deadline_seconds is not None else None
         if deadline is not None and time.monotonic() > deadline:
             raise QueryBudgetExceededError("vector search exceeded deadline before scan")
+
+        if self._has_sqlite_vec and filter_ids is None and gen.metric in ("cosine", "l2"):
+            vec0_hits = self._search_vec0(gen, qvec, limit=limit, min_score=min_score)
+            if vec0_hits is not None:
+                return vec0_hits
 
         if filter_ids is not None:
             if not filter_ids:
@@ -582,6 +635,62 @@ class SQLiteVectorBackend:
             "metric": gen.metric,
             "count": len(rows),
         }
+
+    def _search_vec0(
+        self,
+        gen: VectorGeneration,
+        qvec: tuple[float, ...],
+        *,
+        limit: int,
+        min_score: float,
+    ) -> list[VectorHit] | None:
+        """Query the optional ``sqlite-vec`` ``vec0`` virtual table when present."""
+        vtable = vec0_table_name(gen.generation_id)
+        try:
+            with self._backend.transaction() as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (vtable,),
+                ).fetchone()
+                if exists is None:
+                    return None
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        v.record_id,
+                        v.distance,
+                        m.namespace,
+                        m.parent_id,
+                        m.version,
+                        m.metadata_json
+                    FROM {vtable} AS v
+                    JOIN {_VECTORS_TABLE} AS m
+                      ON m.generation_id = ? AND m.record_id = v.record_id
+                    WHERE v.embedding MATCH ? AND k = ?
+                    ORDER BY v.distance ASC, v.record_id ASC
+                    """,
+                    (gen.generation_id, pack_f32(qvec), limit),
+                ).fetchall()
+        except sqlite3.Error:
+            return None
+
+        hits: list[VectorHit] = []
+        for row in rows:
+            dist = float(row["distance"])
+            score = (1.0 - dist) if gen.metric == "cosine" else -dist
+            if score >= min_score:
+                hits.append(
+                    VectorHit(
+                        record_id=str(row["record_id"]),
+                        score=score,
+                        namespace=str(row["namespace"]),
+                        parent_id=str(row["parent_id"]) if row["parent_id"] is not None else None,
+                        version=str(row["version"]),
+                        metadata=json.loads(str(row["metadata_json"])),
+                    )
+                )
+        hits.sort(key=lambda h: (-h.score, h.record_id))
+        return hits[:limit]
 
     def close(self) -> None:
         return None

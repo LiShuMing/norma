@@ -4,6 +4,7 @@ from norma.storage.migrations import MigrationRunner, ensure_additive_columns
 from norma.storage.postgres import (
     PostgresBackend,
     PostgresConfig,
+    PostgresSyncStateStore,
     build_pg_schema_ddl,
     open_postgres_from_uri,
 )
@@ -13,13 +14,20 @@ from norma.storage.sqlite import (
     configure_sqlite_connection,
     open_sqlite_from_uri,
 )
-from norma.storage.sync_pusher import ReplicaSink, SQLiteReplicaSink, WatermarkReplicaPusher
+from norma.storage.sync_pusher import (
+    PostgresReplicaSink,
+    ReplicaSink,
+    SQLiteReplicaSink,
+    WatermarkReplicaPusher,
+)
 from norma.storage.sync_state import SQLiteSyncStateStore
 
 __all__ = [
     "MigrationRunner",
     "PostgresBackend",
     "PostgresConfig",
+    "PostgresReplicaSink",
+    "PostgresSyncStateStore",
     "ReplicaSink",
     "SQLiteBackend",
     "SQLiteConfig",

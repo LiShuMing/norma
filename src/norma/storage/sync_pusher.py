@@ -10,6 +10,7 @@ from typing import Any, Protocol, runtime_checkable
 from norma.core.errors import SyncConflictError
 from norma.core.protocols import SyncStateStore
 from norma.core.types import SyncWatermark, utc_now_iso
+from norma.storage.postgres import PostgresBackend, _validate_schema_name
 from norma.storage.sqlite import SQLiteBackend
 
 
@@ -93,6 +94,87 @@ class SQLiteReplicaSink:
             """
             SELECT COUNT(*) AS n FROM __norma_replica_rows
             WHERE tenant_id = ? AND namespace = ? AND stream_id = ?
+            """,
+            (tenant_id, namespace, stream_id),
+        )
+        return int(rows[0]["n"]) if rows else 0
+
+
+class PostgresReplicaSink:
+    """PostgreSQL-backed :class:`ReplicaSink` storing replicated JSONB rows by primary key."""
+
+    def __init__(
+        self,
+        backend: PostgresBackend,
+        *,
+        schema: str | None = None,
+        key_field: str = "id",
+    ) -> None:
+        self._backend = backend
+        self._schema = _validate_schema_name(schema or backend.config.schema)
+        self._table = f"{self._schema}.__norma_replica_rows"
+        self._key_field = key_field
+        self.batch_writes = 0
+        self._backend.execute(f"CREATE SCHEMA IF NOT EXISTS {self._schema}")
+        self._backend.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {self._table} (
+                tenant_id TEXT NOT NULL,
+                namespace TEXT NOT NULL,
+                stream_id TEXT NOT NULL,
+                row_key TEXT NOT NULL,
+                payload_json JSONB NOT NULL,
+                synced_at TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, namespace, stream_id, row_key)
+            )
+            """
+        )
+
+    def upsert_batch(
+        self,
+        stream_id: str,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        namespace: str = "default",
+        tenant_id: str = "default",
+    ) -> int:
+        if not rows:
+            return 0
+        now = utc_now_iso()
+        with self._backend.transaction() as conn:
+            for row in rows:
+                conn.execute(
+                    f"""
+                    INSERT INTO {self._table}(
+                        tenant_id, namespace, stream_id, row_key, payload_json, synced_at
+                    ) VALUES (%s, %s, %s, %s, %s::jsonb, %s)
+                    ON CONFLICT(tenant_id, namespace, stream_id, row_key) DO UPDATE SET
+                        payload_json = EXCLUDED.payload_json,
+                        synced_at = EXCLUDED.synced_at
+                    """,
+                    (
+                        tenant_id,
+                        namespace,
+                        stream_id,
+                        str(row[self._key_field]),
+                        json.dumps(dict(row), sort_keys=True, ensure_ascii=False),
+                        now,
+                    ),
+                )
+        self.batch_writes += 1
+        return len(rows)
+
+    def row_count(
+        self,
+        stream_id: str,
+        *,
+        namespace: str = "default",
+        tenant_id: str = "default",
+    ) -> int:
+        rows = self._backend.query(
+            f"""
+            SELECT COUNT(*) AS n FROM {self._table}
+            WHERE tenant_id = %s AND namespace = %s AND stream_id = %s
             """,
             (tenant_id, namespace, stream_id),
         )

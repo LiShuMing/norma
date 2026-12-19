@@ -12,6 +12,11 @@ from norma.retrieval.hybrid import (
     fuse_channels,
     reciprocal_rank_fusion,
 )
+from norma.retrieval.pg import (
+    PgVectorBackend,
+    PostgresFullTextBackend,
+    format_pgvector_literal,
+)
 from norma.retrieval.rerank import (
     GuardedReranker,
     RerankCandidate,
@@ -26,6 +31,7 @@ from norma.retrieval.vector import (
     pack_f32,
     sqlite_vec_available,
     unpack_f32,
+    vec0_table_name,
 )
 
 __all__ = [
@@ -33,6 +39,8 @@ __all__ = [
     "GuardedReranker",
     "HybridConfig",
     "HybridRetriever",
+    "PgVectorBackend",
+    "PostgresFullTextBackend",
     "RerankCandidate",
     "RerankOutcome",
     "RerankResult",
@@ -41,6 +49,7 @@ __all__ = [
     "SQLiteFullTextBackend",
     "SQLiteVectorBackend",
     "build_guarded_fts_query",
+    "format_pgvector_literal",
     "fuse_channels",
     "normalize_cjk_for_fts",
     "numpy_available",
@@ -48,4 +57,5 @@ __all__ = [
     "reciprocal_rank_fusion",
     "sqlite_vec_available",
     "unpack_f32",
+    "vec0_table_name",
 ]
