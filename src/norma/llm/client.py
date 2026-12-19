@@ -93,8 +93,8 @@ class CostEstimator:
         )
 
 
-def extract_json_object(text: str) -> Any:
-    """Parse strict JSON or fenced ```json blocks from LLM output."""
+def extract_json_object(text: str, *, allow_embedded: bool = False) -> Any:
+    """Parse strict JSON, fenced ```json blocks, or optionally an embedded object."""
     stripped = text.strip()
     try:
         return json.loads(stripped)
@@ -102,13 +102,18 @@ def extract_json_object(text: str) -> Any:
         match = _FENCED_JSON_RE.search(stripped)
         if match is not None:
             return json.loads(match.group(1).strip())
+        if allow_embedded:
+            start = stripped.find("{")
+            end = stripped.rfind("}")
+            if 0 <= start < end:
+                return json.loads(stripped[start : end + 1])
         raise
 
 
 def _raise_for_http_error(provider_name: str, resp: httpx.Response) -> None:
     if resp.status_code == 429:
         raise RateLimitError(f"HTTP 429 from {provider_name}", status_code=429, response=resp)
-    if resp.status_code >= 500:
+    if resp.status_code == 408 or resp.status_code >= 500:
         raise ProviderError(
             f"HTTP {resp.status_code} from {provider_name}: {resp.text[:200]}",
             status_code=resp.status_code,
@@ -183,8 +188,21 @@ def _parse_openai_chat(
     provider_name: str,
     latency_ms: float = 0.0,
 ) -> ChatResponse:
-    choice = data["choices"][0]
-    message = choice.get("message") or {}
+    try:
+        choices = data["choices"]
+        if not isinstance(choices, list) or not choices:
+            raise KeyError("choices")
+        choice = choices[0]
+        if not isinstance(choice, Mapping):
+            raise TypeError("choice")
+        message = choice["message"]
+        if not isinstance(message, Mapping):
+            raise TypeError("message")
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ProviderError(
+            f"malformed response from {provider_name}: missing choices[0].message",
+            retryable=False,
+        ) from exc
     raw_content = message.get("content")
     content = "" if raw_content is None else str(raw_content)
     reasoning_raw = message.get("reasoning_content")
@@ -321,10 +339,12 @@ class OpenAICompatibleProvider:
         timeout_s: float = 60.0,
         trust_env: bool = True,
         transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
     ) -> None:
         self.provider_name = provider_name
+        self._own_client = client is None
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        self._client = httpx.Client(
+        self._client = client or httpx.Client(
             base_url=base_url.rstrip("/"),
             headers=headers,
             timeout=timeout_s,
@@ -423,7 +443,8 @@ class OpenAICompatibleProvider:
         return _parse_openai_embeddings(resp.json(), model=model, provider_name=self.provider_name)
 
     def close(self) -> None:
-        self._client.close()
+        if self._own_client:
+            self._client.close()
 
     def __enter__(self) -> OpenAICompatibleProvider:
         return self
@@ -444,10 +465,12 @@ class AsyncOpenAICompatibleProvider:
         timeout_s: float = 60.0,
         trust_env: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> None:
         self.provider_name = provider_name
+        self._own_client = client is None
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        self._client = httpx.AsyncClient(
+        self._client = client or httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers=headers,
             timeout=timeout_s,
@@ -549,7 +572,8 @@ class AsyncOpenAICompatibleProvider:
         return _parse_openai_embeddings(resp.json(), model=model, provider_name=self.provider_name)
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._own_client:
+            await self._client.aclose()
 
 
 class AnthropicProvider:
@@ -565,9 +589,11 @@ class AnthropicProvider:
         timeout_s: float = 60.0,
         trust_env: bool = True,
         transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
     ) -> None:
         self.provider_name = provider_name
-        self._client = httpx.Client(
+        self._own_client = client is None
+        self._client = client or httpx.Client(
             base_url=base_url.rstrip("/"),
             headers={"x-api-key": api_key, "anthropic-version": anthropic_version},
             timeout=timeout_s,
@@ -605,7 +631,8 @@ class AnthropicProvider:
         )
 
     def close(self) -> None:
-        self._client.close()
+        if self._own_client:
+            self._client.close()
 
     def __enter__(self) -> AnthropicProvider:
         return self
@@ -627,9 +654,11 @@ class AsyncAnthropicProvider:
         timeout_s: float = 60.0,
         trust_env: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> None:
         self.provider_name = provider_name
-        self._client = httpx.AsyncClient(
+        self._own_client = client is None
+        self._client = client or httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers={"x-api-key": api_key, "anthropic-version": anthropic_version},
             timeout=timeout_s,
@@ -667,7 +696,8 @@ class AsyncAnthropicProvider:
         )
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._own_client:
+            await self._client.aclose()
 
 
 def _record_chat_usage(
@@ -963,9 +993,10 @@ class AsyncChatClient:
         cost_estimator: CostEstimator | None = None,
         namespace: str = "default",
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        semaphore: asyncio.Semaphore | None = None,
     ) -> None:
         self._provider = provider
-        self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        self._semaphore = semaphore or asyncio.Semaphore(max(1, max_concurrency))
         self._retry = retry or RetryPolicy()
         self._cache = cache
         self._ledger = ledger
@@ -1116,6 +1147,32 @@ class AsyncChatClient:
         if isinstance(last_exc, ProviderError):
             raise last_exc
         raise ProviderError(f"async chat completion failed after {attempt} attempts") from last_exc
+
+    async def complete_json(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        model: str,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+        use_cache: bool = True,
+        trace_id: str | None = None,
+        extra_body: Mapping[str, Any] | None = None,
+    ) -> Any:
+        """Run an async chat completion and parse strict or fenced JSON."""
+        resp = await self.complete(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            use_cache=use_cache,
+            trace_id=trace_id,
+            extra_body=extra_body,
+        )
+        try:
+            return extract_json_object(resp.content)
+        except json.JSONDecodeError as exc:
+            raise ProviderError(f"model '{model}' did not return valid JSON") from exc
 
     async def complete_structured(
         self,

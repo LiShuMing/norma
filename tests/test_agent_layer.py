@@ -496,6 +496,47 @@ class TestAgentLayer(unittest.TestCase):
 
         asyncio.run(_check_async())
 
+    def test_injected_client_408_retry_malformed_and_embedded_json(self) -> None:
+        from norma.llm import extract_json_object
+
+        self.assertEqual(
+            extract_json_object('Result:\n{"ok": true}\nDone.', allow_embedded=True),
+            {"ok": True},
+        )
+
+        attempts = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            body = json.loads(request.content)
+            if body["model"] == "malformed":
+                return httpx.Response(200, json={"choices": []})
+            if attempts == 1:
+                return httpx.Response(408, text="timeout")
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"v": 2}'}}]})
+
+        injected = httpx.Client(
+            base_url="https://mock.local/v1",
+            transport=httpx.MockTransport(handler),
+        )
+        provider = OpenAICompatibleProvider(base_url="https://mock.local/v1", client=injected)
+        client = ChatClient(provider, retry=RetryPolicy(max_attempts=2, base_delay_s=0.0))
+        res = client.complete_json([ChatMessage(role="user", content="hi")], model="retry-408")
+        self.assertEqual(res, {"v": 2})
+        self.assertEqual(attempts, 2)
+
+        before = attempts
+        with self.assertRaises(ProviderError) as ctx:
+            client.complete([ChatMessage(role="user", content="hi")], model="malformed")
+        self.assertFalse(ctx.exception.retryable)
+        self.assertEqual(attempts - before, 1)
+
+        # Injected client must NOT be closed by provider.close()
+        provider.close()
+        self.assertFalse(injected.is_closed)
+        injected.close()
+
 
 if __name__ == "__main__":
     unittest.main()
