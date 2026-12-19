@@ -37,6 +37,25 @@ class FileLock:
     def path(self) -> Path:
         return self._path
 
+    @property
+    def is_locked(self) -> bool:
+        """Return True while this instance currently holds the advisory file lock."""
+        return self._fd is not None
+
+    def fileno(self) -> int:
+        """Return the open file descriptor while locked, or raise ``ValueError``."""
+        if self._fd is None:
+            raise ValueError("FileLock is not currently held")
+        return self._fd
+
+    def write_pid(self, pid: int | None = None) -> None:
+        """Overwrite the held lockfile with the owning process ID without unlinking it."""
+        fd = self.fileno()
+        owner_pid = os.getpid() if pid is None else int(pid)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{owner_pid}\n".encode("ascii"))
+
     def acquire(self) -> None:
         """Acquire the advisory lock or raise :class:`LockAcquisitionError`."""
         if self._fd is not None:

@@ -83,10 +83,16 @@ class TestJobsQueueLockAndBreaker(unittest.TestCase):
     def test_file_lock_excludes_second_holder_and_preserves_inode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             lock_path = Path(tmp) / "refresh.lock"
-            with FileLock(lock_path, timeout=0.0):
+            with FileLock(lock_path, timeout=0.0) as held:
+                self.assertTrue(held.is_locked)
+                held.write_pid(12345)
+                self.assertEqual(lock_path.read_text(encoding="ascii").strip(), "12345")
                 inode_during = lock_path.stat().st_ino
                 with self.assertRaises(LockAcquisitionError):
                     FileLock(lock_path, timeout=0.0).acquire()
+            self.assertFalse(held.is_locked)
+            with self.assertRaises(ValueError):
+                held.write_pid()
             # Lockfile inode must remain intact after release (never unlinked).
             self.assertTrue(lock_path.is_file())
             self.assertEqual(lock_path.stat().st_ino, inode_during)
@@ -108,6 +114,12 @@ class TestJobsQueueLockAndBreaker(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 cb.call(self._boom)
         self.assertEqual(cb.state, "open")
+        self.assertEqual(cb.consecutive_failures, 2)
+        snap = cb.snapshot()
+        self.assertEqual(snap["state"], "open")
+        self.assertEqual(snap["failure_count"], 2)
+        self.assertEqual(snap["failure_threshold"], 2)
+        self.assertEqual(snap["recovery_timeout_s"], 10.0)
 
         with self.assertRaises(CircuitOpenError):
             cb.call(lambda: "blocked")
@@ -118,6 +130,7 @@ class TestJobsQueueLockAndBreaker(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             cb.call(self._boom)
         self.assertEqual(cb.state, "open")
+        self.assertEqual(cb.consecutive_failures, 3)
 
         # After another recovery timeout, successful probe closes the breaker.
         clock.advance(10.0)

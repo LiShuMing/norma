@@ -5,7 +5,12 @@ All notable changes to `norma` are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-19
+
 ### Added
+- PEP 561 `py.typed` marker, `FileLock.write_pid()`/`is_locked`/`fileno()`,
+  `CircuitBreaker.consecutive_failures`/`snapshot()`, and GitHub Actions Python 3.11/3.12
+  + PostgreSQL `pgvector` TCK CI matrix.
 - Phase 0: Repository scaffold, `RULES.md`, `AGENTS.md`, `pyproject.toml`, CI workflow,
   cross-language JSON Schemas (`contracts/`), zero-dependency microkernel (`norma.core`),
   reusable TCK contract suites & independent in-memory fakes (`norma.testing`), and

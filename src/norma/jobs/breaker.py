@@ -51,6 +51,34 @@ class CircuitBreaker:
             self._maybe_transition_to_half_open()
             return self._state
 
+    @property
+    def consecutive_failures(self) -> int:
+        """Return the current count of consecutive recorded failures."""
+        with self._lock:
+            return self._consecutive_failures
+
+    @property
+    def failure_threshold(self) -> int:
+        """Return the configured consecutive failure threshold that opens the breaker."""
+        return self._failure_threshold
+
+    @property
+    def recovery_timeout_s(self) -> float:
+        """Return the configured open-to-half-open cooldown window in seconds."""
+        return self._recovery_timeout_s
+
+    def snapshot(self) -> dict[str, object]:
+        """Return a thread-safe health/telemetry snapshot of breaker state and thresholds."""
+        with self._lock:
+            self._maybe_transition_to_half_open()
+            return {
+                "name": self.name,
+                "state": self._state,
+                "failure_count": self._consecutive_failures,
+                "failure_threshold": self._failure_threshold,
+                "recovery_timeout_s": self._recovery_timeout_s,
+            }
+
     def _maybe_transition_to_half_open(self) -> None:
         if (
             self._state == "open"

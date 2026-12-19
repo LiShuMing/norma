@@ -3,23 +3,56 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 jobs:
-  lint-and-test:
+  lint-type-test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: Install dev tools
-        run: python -m pip install --upgrade pip && pip install -e ".[dev]"
+          python-version: ${{ matrix.python-version }}
+      - name: Install core, local acceleration, and dev tools
+        run: python -m pip install --upgrade pip && pip install -e ".[all-local,dev]"
       - name: Lint and format check
         run: |
           ruff check src tests
           ruff format --check src tests
       - name: Type check
         run: mypy src
-      - name: Unit and TCK tests
+      - name: Unit, contract, and SQLite TCK tests
         run: pytest -v
+
+  postgres-pgvector-tck:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: norma
+          POSTGRES_PASSWORD: norma_ci_password
+          POSTGRES_DB: norma_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U norma -d norma_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PostgreSQL and pgvector extras
+        run: python -m pip install --upgrade pip && pip install -e ".[postgres,pgvector,dev]"
+      - name: Run PostgreSQL + pgvector TCK suite
+        env:
+          NORMA_TEST_PG_DSN: postgresql://norma:norma_ci_password@127.0.0.1:5432/norma_test
+        run: pytest tests/test_postgres_and_sync.py tests/tck/test_postgres_tck.py -v
