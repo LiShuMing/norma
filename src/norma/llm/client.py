@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import threading
@@ -978,6 +979,18 @@ class ChatClient:
             f"structured output validation failed for {response_model.__name__}: {last_error}"
         ) from last_error
 
+    def close(self) -> None:
+        """Close the underlying provider transport if it exposes ``close()``."""
+        closer = getattr(self._provider, "close", None)
+        if callable(closer):
+            closer()
+
+    def __enter__(self) -> ChatClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
 
 class AsyncChatClient:
     """Async chat client for FastAPI/asyncio services with cache, ledger, and Pydantic outputs."""
@@ -1218,6 +1231,20 @@ class AsyncChatClient:
         raise ProviderError(
             f"structured output validation failed for {response_model.__name__}: {last_error}"
         ) from last_error
+
+    async def aclose(self) -> None:
+        """Close the underlying async provider transport if it exposes ``aclose()``."""
+        closer = getattr(self._provider, "aclose", None)
+        if callable(closer):
+            result = closer()
+            if inspect.isawaitable(result):
+                await result
+
+    async def __aenter__(self) -> AsyncChatClient:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
 
 
 class EmbeddingClient:
