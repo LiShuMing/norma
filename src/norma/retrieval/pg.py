@@ -235,10 +235,12 @@ class PgVectorBackend:
         *,
         schema: str | None = None,
         source_machine_id: str = "local",
+        require_pgvector: bool = False,
     ) -> None:
         self._backend = backend
         self._schema = _validate_schema_name(schema or backend.config.schema)
         self._enable_pgvector = backend.config.enable_pgvector
+        self._require_pgvector = require_pgvector
         self._source_machine_id = source_machine_id
         self._gen_table = f"{self._schema}.__norma_vector_generations"
         self._vec_table = f"{self._schema}.__norma_vectors"
@@ -247,7 +249,12 @@ class PgVectorBackend:
     def _ensure_tables(self) -> None:
         self._backend.execute(f"CREATE SCHEMA IF NOT EXISTS {self._schema}")
         if self._enable_pgvector:
-            self._backend.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            try:
+                self._backend.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            except Exception:
+                if self._require_pgvector:
+                    raise
+                self._enable_pgvector = False
         self._backend.execute(
             f"""
             CREATE TABLE IF NOT EXISTS {self._gen_table} (
