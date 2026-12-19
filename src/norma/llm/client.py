@@ -138,10 +138,24 @@ def _should_retry_exception(exc: Exception) -> bool:
     return True
 
 
-def _serialize_message_content(content: str | Sequence[Mapping[str, Any]]) -> Any:
-    if isinstance(content, str):
+def _serialize_message_content(content: str | Sequence[Mapping[str, Any]] | None) -> Any:
+    if content is None or isinstance(content, str):
         return content
     return [dict(part) for part in content]
+
+
+def _serialize_openai_message(message: ChatMessage) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "role": message.role,
+        "content": _serialize_message_content(message.content),
+    }
+    if message.name is not None:
+        out["name"] = message.name
+    if message.tool_call_id is not None:
+        out["tool_call_id"] = message.tool_call_id
+    if message.tool_calls is not None:
+        out["tool_calls"] = [dict(tc) for tc in message.tool_calls]
+    return out
 
 
 def _build_openai_chat_payload(
@@ -159,9 +173,7 @@ def _build_openai_chat_payload(
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model,
-        "messages": [
-            {"role": m.role, "content": _serialize_message_content(m.content)} for m in messages
-        ],
+        "messages": [_serialize_openai_message(m) for m in messages],
     }
     if temperature is not None:
         payload["temperature"] = temperature
@@ -801,10 +813,7 @@ class ChatClient:
                 "model": model,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
-                "messages": [
-                    {"role": m.role, "content": _serialize_message_content(m.content)}
-                    for m in messages
-                ],
+                "messages": [_serialize_openai_message(m) for m in messages],
             }
             if extra_kwargs:
                 cache_payload["extra"] = extra_kwargs
@@ -1054,10 +1063,7 @@ class AsyncChatClient:
                 "model": model,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
-                "messages": [
-                    {"role": m.role, "content": _serialize_message_content(m.content)}
-                    for m in messages
-                ],
+                "messages": [_serialize_openai_message(m) for m in messages],
             }
             if extra_kwargs:
                 cache_payload["extra"] = extra_kwargs

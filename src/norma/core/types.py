@@ -374,10 +374,13 @@ class UsageRecord:
 
 @dataclass(frozen=True, slots=True)
 class ChatMessage:
-    """Single message in an LLM chat exchange (text or multimodal content blocks)."""
+    """Single message in an LLM chat exchange (text, multimodal, or tool-call history)."""
 
     role: Literal["system", "user", "assistant", "tool"]
-    content: str | Sequence[Mapping[str, Any]]
+    content: str | Sequence[Mapping[str, Any]] | None = None
+    name: str | None = None
+    tool_call_id: str | None = None
+    tool_calls: Sequence[Mapping[str, Any]] | None = None
 
 
 @dataclass(frozen=True, slots=True)

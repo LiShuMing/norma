@@ -343,6 +343,52 @@ class TestAgentLayer(unittest.TestCase):
         finally:
             anth.close()
 
+    def test_openai_chat_serializes_tool_history_fields(self) -> None:
+        captured: list[dict[str, object]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gpt-test",
+                    "choices": [{"message": {"content": "done"}, "finish_reason": "stop"}],
+                },
+            )
+
+        with OpenAICompatibleProvider(
+            base_url="https://mock.local/v1",
+            api_key="test-placeholder",
+            transport=httpx.MockTransport(handler),
+        ) as provider:
+            resp = provider.complete(
+                [
+                    ChatMessage(role="user", content="check weather"),
+                    ChatMessage(
+                        role="assistant",
+                        content=None,
+                        tool_calls=[
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "weather", "arguments": "{}"},
+                            }
+                        ],
+                    ),
+                    ChatMessage(
+                        role="tool", content="sunny", name="weather", tool_call_id="call_1"
+                    ),
+                ],
+                model="gpt-test",
+            )
+            self.assertEqual(resp.content, "done")
+            msgs = captured[0]["messages"]
+            assert isinstance(msgs, list)
+            self.assertEqual(msgs[1]["tool_calls"][0]["id"], "call_1")
+            self.assertIsNone(msgs[1]["content"])
+            self.assertEqual(msgs[2]["tool_call_id"], "call_1")
+            self.assertEqual(msgs[2]["name"], "weather")
+
     def test_llm_env_allowlist_and_secret_redaction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env_path = Path(tmp) / ".env"
