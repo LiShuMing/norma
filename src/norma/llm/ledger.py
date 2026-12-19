@@ -105,14 +105,14 @@ class SQLiteUsageLedger:
                 namespace=str(row["namespace"]),
                 provider=str(row["provider"]),
                 model=str(row["model"]),
-                operation=row["operation"],  # type: ignore[arg-type]
+                operation=row["operation"],
                 input_tokens=int(row["input_tokens"]),
                 output_tokens=int(row["output_tokens"]),
                 cached_input_tokens=int(row["cached_input_tokens"]),
                 cost_usd=float(row["cost_usd"]),
                 latency_ms=float(row["latency_ms"]),
                 cache_hit=bool(row["cache_hit"]),
-                status=row["status"],  # type: ignore[arg-type]
+                status=row["status"],
                 trace_id=str(row["trace_id"]) if row["trace_id"] is not None else None,
                 created_at=str(row["created_at"]),
             )

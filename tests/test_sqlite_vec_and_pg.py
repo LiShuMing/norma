@@ -202,6 +202,29 @@ class TestPostgresAdaptersAndSqliteVec(unittest.TestCase):
             hits = vec.search((1.0, 0.0), model_id="m1")
             self.assertEqual([h.record_id for h in hits], ["a"])
 
+    def test_sqlite_vector_real_vec0_l1_search(self) -> None:
+        from norma.retrieval import sqlite_vec_available
+
+        if not sqlite_vec_available():
+            self.skipTest("sqlite-vec extension not installed")
+        with SQLiteBackend(":memory:") as db:
+            vec = SQLiteVectorBackend(db, prefer_sqlite_vec=True)
+            self.assertEqual(vec.acceleration_tier, "sqlite-vec")
+            self.assertTrue(vec.capabilities().supports_ann_index)
+            gen = vec.create_generation(model_id="vec0-m1", dimension=3, metric="cosine")
+            vec.upsert_vectors(
+                gen.generation_id,
+                [
+                    VectorRecord(record_id="a", values=(1.0, 0.0, 0.0)),
+                    VectorRecord(record_id="b", values=(0.0, 1.0, 0.0)),
+                    VectorRecord(record_id="c", values=(0.8, 0.6, 0.0)),
+                ],
+            )
+            vec.activate_generation(gen.generation_id)
+            hits = vec.search((0.95, 0.05, 0.0), model_id="vec0-m1", limit=2)
+            self.assertEqual([h.record_id for h in hits], ["a", "c"])
+            self.assertGreater(hits[0].score, hits[1].score)
+
 
 if __name__ == "__main__":
     unittest.main()

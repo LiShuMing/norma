@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from importlib import metadata as importlib_metadata
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 from norma.core.errors import BackendNotFoundError
@@ -77,7 +77,7 @@ class BackendRegistry:
             factory = discovered[key].load()
             if not callable(factory):
                 raise BackendNotFoundError(f"entry point '{key}' did not resolve to a callable")
-            return factory
+            return cast(BackendFactory, factory)
         available = ", ".join(self.list_schemes()) or "<none>"
         raise BackendNotFoundError(
             f"no backend registered for scheme '{key}' (available: {available})"

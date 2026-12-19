@@ -103,10 +103,10 @@ def reciprocal_rank_fusion(
             fts_ranks[hit.doc_id] = (rank, hit)
             scores[hit.doc_id] = scores.get(hit.doc_id, 0.0) + fts_weight / (rrf_k + rank)
 
-    for rank, hit in enumerate(vector_hits, start=1):
-        key = hit.parent_id or hit.record_id
+    for rank, vhit in enumerate(vector_hits, start=1):
+        key = vhit.parent_id or vhit.record_id
         if key not in vec_ranks:
-            vec_ranks[key] = (rank, hit)
+            vec_ranks[key] = (rank, vhit)
             scores[key] = scores.get(key, 0.0) + vector_weight / (rrf_k + rank)
 
     fused: list[HybridHit] = []

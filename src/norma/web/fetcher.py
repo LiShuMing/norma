@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -87,7 +88,7 @@ class CachedHttpFetcher:
             """
         )
 
-    def _read_cache(self, canonical_url: str) -> dict[str, object] | None:
+    def _read_cache(self, canonical_url: str) -> dict[str, Any] | None:
         if self._cache is None:
             return None
         rows = self._cache.query(
@@ -135,14 +136,14 @@ class CachedHttpFetcher:
         cached = self._read_cache(canonical)
 
         if cached is not None and not force_refresh:
-            age = now - float(cached["fetched_at"])  # type: ignore[arg-type]
+            age = now - float(cached["fetched_at"])
             if age <= self._ttl_seconds:
                 return FetchResult(
                     url=url,
                     canonical_url=canonical,
-                    status_code=int(cached["status_code"]),  # type: ignore[arg-type]
+                    status_code=int(cached["status_code"]),
                     content_type=str(cached["content_type"]),
-                    body=bytes(cached["body"]),  # type: ignore[arg-type]
+                    body=bytes(cached["body"]),
                     etag=str(cached["etag"]) if cached["etag"] is not None else None,
                     last_modified=(
                         str(cached["last_modified"])
@@ -169,8 +170,8 @@ class CachedHttpFetcher:
             raise ProviderError(f"HTTP fetch failed for '{canonical}': {exc}") from exc
 
         if resp.status_code == 304 and cached is not None:
-            body = bytes(cached["body"])  # type: ignore[arg-type]
-            status_code = int(cached["status_code"])  # type: ignore[arg-type]
+            body = bytes(cached["body"])
+            status_code = int(cached["status_code"])
             content_type = str(cached["content_type"])
             etag = resp.headers.get("etag") or (
                 str(cached["etag"]) if cached["etag"] is not None else None

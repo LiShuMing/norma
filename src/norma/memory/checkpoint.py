@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from norma.core.types import CheckpointRecord
 from norma.storage.sqlite import SQLiteBackend
@@ -121,11 +122,11 @@ class SQLiteCheckpointStore:
             return int(cur.rowcount)
 
     @staticmethod
-    def _row_to_checkpoint(row: dict[str, object]) -> CheckpointRecord:
+    def _row_to_checkpoint(row: dict[str, Any]) -> CheckpointRecord:
         return CheckpointRecord(
             checkpoint_id=str(row["checkpoint_id"]),
             thread_id=str(row["thread_id"]),
-            step=int(row["step"]),  # type: ignore[arg-type]
+            step=int(row["step"]),
             state=json.loads(str(row["state_json"])),
             parent_id=str(row["parent_id"]) if row["parent_id"] is not None else None,
             namespace=str(row["namespace"]),

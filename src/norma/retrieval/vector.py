@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 from norma.core.capabilities import Dialect, StorageCapabilities
 from norma.core.errors import (
@@ -88,7 +89,7 @@ def _try_load_sqlite_vec(conn: sqlite3.Connection) -> bool:
 
 
 def _score_rows_numpy(
-    rows: list[dict[str, object]],
+    rows: list[dict[str, Any]],
     qvec: tuple[float, ...],
     *,
     dimension: int,
@@ -99,7 +100,7 @@ def _score_rows_numpy(
     expected_bytes = dimension * 4
     buf = bytearray(len(rows) * expected_bytes)
     for idx, row in enumerate(rows):
-        blob = bytes(row["values_blob"])  # type: ignore[arg-type]
+        blob = bytes(row["values_blob"])
         if len(blob) != expected_bytes:
             raise VectorDimensionError(
                 f"corrupt vector BLOB: expected {expected_bytes} bytes, got {len(blob)}"
@@ -210,17 +211,17 @@ class SQLiteVectorBackend:
         )
 
     @staticmethod
-    def _row_to_generation(row: dict[str, object]) -> VectorGeneration:
+    def _row_to_generation(row: dict[str, Any]) -> VectorGeneration:
         return VectorGeneration(
             generation_id=str(row["generation_id"]),
             tenant_id=str(row["tenant_id"]),
             namespace=str(row["namespace"]),
             model_id=str(row["model_id"]),
-            dimension=int(row["dimension"]),  # type: ignore[arg-type]
-            metric=row["metric"],  # type: ignore[arg-type]
+            dimension=int(row["dimension"]),
+            metric=row["metric"],
             chunker_version=str(row["chunker_version"]),
-            status=row["status"],  # type: ignore[arg-type]
-            vector_count=int(row["vector_count"]),  # type: ignore[arg-type]
+            status=row["status"],
+            vector_count=int(row["vector_count"]),
             created_at=str(row["created_at"]),
             activated_at=str(row["activated_at"]) if row["activated_at"] is not None else None,
             source_machine_id=str(row["source_machine_id"]),
