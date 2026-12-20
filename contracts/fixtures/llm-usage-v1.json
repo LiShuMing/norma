@@ -1,0 +1,79 @@
+{
+  "schema": "llm-usage-v1.schema.json",
+  "valid": [
+    {
+      "name": "chat_completion_ok",
+      "record": {
+        "schema_version": 1,
+        "usage_id": "use-001",
+        "tenant_id": "default",
+        "namespace": "default",
+        "provider": "openai-compat",
+        "model": "gpt-mini",
+        "operation": "chat",
+        "input_tokens": 250,
+        "output_tokens": 80,
+        "cached_input_tokens": 50,
+        "cost_usd": 0.00042,
+        "latency_ms": 112.5,
+        "cache_hit": false,
+        "status": "ok",
+        "trace_id": "trace-abc-123",
+        "created_at": "2026-01-15T11:00:00.000Z"
+      }
+    },
+    {
+      "name": "embedding_cache_hit_null_trace",
+      "record": {
+        "schema_version": 1,
+        "usage_id": "use-002",
+        "tenant_id": "default",
+        "namespace": "search",
+        "provider": "local-embed",
+        "model": "bge-m3",
+        "operation": "embedding",
+        "input_tokens": 64,
+        "output_tokens": 0,
+        "cached_input_tokens": 64,
+        "cost_usd": 0.0,
+        "latency_ms": 1.2,
+        "cache_hit": true,
+        "status": "ok",
+        "trace_id": null,
+        "created_at": "2026-01-15T11:01:00.000Z"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "invalid_operation",
+      "reason": "operation must be chat, embedding, rerank, or tool",
+      "record": {
+        "schema_version": 1,
+        "usage_id": "use-bad-op",
+        "provider": "openai-compat",
+        "model": "gpt-mini",
+        "operation": "image",
+        "input_tokens": 10,
+        "output_tokens": 0,
+        "latency_ms": 5.0,
+        "created_at": "2026-01-15T11:00:00.000Z"
+      }
+    },
+    {
+      "name": "negative_input_tokens",
+      "reason": "input_tokens must be >= 0",
+      "record": {
+        "schema_version": 1,
+        "usage_id": "use-neg",
+        "provider": "openai-compat",
+        "model": "gpt-mini",
+        "operation": "chat",
+        "input_tokens": -1,
+        "output_tokens": 10,
+        "latency_ms": 5.0,
+        "created_at": "2026-01-15T11:00:00.000Z"
+      }
+    }
+  ]
+}

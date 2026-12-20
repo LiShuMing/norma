@@ -1,0 +1,11 @@
+# Canonical Cargo workspace/crate lint baseline (Rust Edition 2021, MSRV 1.94).
+# Copy `[workspace.lints.clippy]` into workspace manifests (with `lints.workspace = true`
+# in member crates) or `[lints.clippy]` into single-crate manifests.
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.94"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"

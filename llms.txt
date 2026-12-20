@@ -1,0 +1,62 @@
+# Norma (llms.txt)
+
+> Standalone multi-language engineering standards, zero-dependency cross-repo governance CLIs,
+> cross-language JSON Schema contracts, and domain-agnostic foundation libraries for
+> Python, Go, Rust, and TypeScript.
+
+## Instant Discovery (1 Command)
+
+Run this first to inspect current release version, toolchain pins, packages, contracts,
+templates, and exact CLI commands in machine-readable JSON (Python 3.11+ stdlib, zero install):
+
+```bash
+python3 tools/norma_cli.py manifest --json
+```
+
+## Canonical Entry Points
+
+- [RULES.md](RULES.md) — Mandatory commit identity (`shuming.li <ming.moriarty@gmail.com>`) and credential/public-content safety rules. Read before any Git write.
+- [AGENTS.md](AGENTS.md) — Two-mode coding-agent router (using Norma downstream vs developing Norma itself).
+- [skills/norma/SKILL.md](skills/norma/SKILL.md) — Drop-in Agent Skill playbook (bootstrap, audit, library reuse decision table, release workflow).
+- [STANDARDS.md](STANDARDS.md) — Authoritative 9-language standards (Primary: Python, Rust, Go, TypeScript; Reference: C/C++, Java, OCaml, Lean 4, Shell).
+- [VERSIONING.md](VERSIONING.md) — Three-layer versioning policy (lockstep SemVer in `VERSION`, dual Git tags `vX.Y.Z` + `go/vX.Y.Z`, Expand-Contract schemas, `.norma.toml` tracking).
+- [standards/versions.toml](standards/versions.toml) — Machine-readable version pins.
+- [contracts/README.md](contracts/README.md) — Draft 2020-12 JSON Schemas + four-language golden fixtures (`contracts/fixtures/`).
+
+## Common Agent Commands (All Zero-Dep, All Support `--json`)
+
+```bash
+# 1. Check host compilers, runtimes, and linters
+python3 tools/norma_cli.py doctor --tier primary --strict --json
+
+# 2. Audit any repository against Norma standards (auto-reads .norma.toml)
+python3 tools/norma_cli.py audit --target /path/to/repo --json
+
+# 3. Preview (dry-run) or apply standard configs + .norma.toml stamp into a repository
+python3 tools/norma_cli.py sync --target /path/to/repo --langs python,go --init-governance --write-stamp
+python3 tools/norma_cli.py sync --target /path/to/repo --langs python,go --init-governance --write-stamp --apply
+
+# 4. Print version-pinned dependency & import snippet for Python, Go, Rust, or TypeScript
+python3 tools/norma_cli.py snippet --lang go --source git
+
+# 5. Run Git-object formatting + credential/hygiene scan on any repository
+python3 tools/norma_cli.py hygiene --repo /path/to/repo --json
+
+# 6. Check lockstep SemVer parity or preview a release bump
+python3 tools/norma_cli.py version --check --json
+python3 tools/norma_cli.py version --bump minor --json
+```
+
+## Multi-Language Foundation Capabilities
+
+- **All 4 Primary Languages (`src/norma/`, `go/`, `rust/crates/norma-core`, `typescript/src/`)**:
+  `contracts` (5 JSON Schemas), `blobs` (SHA-256 + CAS + verified `Envelope`), `security` (`Redactor` + SSRF `validate_public_http_url`), `web` (`canonicalize_url`), `retrieval` (weighted RRF `fuse_channels` + `normalize_unit_vector`), `jobs` (`CircuitBreaker` + atomic write), `eval` (IR metrics + `percentile`).
+- **Python Full Stack (`src/norma/`)** additionally provides:
+  `storage` (SQLite WAL/migrations/replica sync + PostgreSQL/`pgvector`), `retrieval` (Guarded FTS5 CJK bigram + Generation vector indexes + `GuardedReranker`), `llm` (sync/async OpenAI-compat & Anthropic + structured Pydantic output + cache + usage ledger), `memory` (provenance `RecallStore` + `CheckpointStore`), `context` (`MarkdownSectionChunker` + `ContextPacker`), `runtime` (OTel spans + `BoundedPoller` + `MCPGuardrail`), `web` (`CachedHttpFetcher`), `testing` (TCK suites + fakes).
+
+## Guardrails
+
+- Zero business coupling: never mention downstream repos or product schemas inside `norma`.
+- Dry-run first: `sync` and `version --bump` never modify files without `--apply`.
+- Never auto-commit, auto-tag, or auto-push without explicit user authorization.
+- Run `make check` before reporting changes to `norma` complete.

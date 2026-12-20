@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "description": "Shared cross-language behavioral parity vectors verified identically by Python, Go, Rust, and TypeScript.",
+  "canonicalize_url": [
+    {
+      "name": "strip_default_https_port_tracking_and_fragment",
+      "input": "HTTPS://Example.COM:443/docs/page/?b=2&utm_source=x&fbclid=y&a=1#frag",
+      "strip_www": false,
+      "preserve_trailing_slash": false,
+      "expected": "https://example.com/docs/page?a=1&b=2"
+    },
+    {
+      "name": "strip_www_and_preserve_trailing_slash",
+      "input": "http://www.Example.org:80/dir/?ref=home&k=v",
+      "strip_www": true,
+      "preserve_trailing_slash": true,
+      "expected": "http://example.org/dir/?k=v"
+    },
+    {
+      "name": "keep_non_default_port_and_normalize_root",
+      "input": "https://api.example.com:8443?z=9&a=1&utm_medium=email",
+      "strip_www": false,
+      "preserve_trailing_slash": false,
+      "expected": "https://api.example.com:8443/?a=1&z=9"
+    }
+  ],
+  "ssrf_guard": [
+    { "url": "https://example.com/path?a=1", "allow_http": false, "allowed": true },
+    { "url": "http://example.com/path", "allow_http": false, "allowed": false },
+    { "url": "http://example.com/path", "allow_http": true, "allowed": true },
+    { "url": "https://user:pass@example.com/", "allow_http": false, "allowed": false },
+    { "url": "https://localhost/api", "allow_http": false, "allowed": false },
+    { "url": "https://svc.internal/api", "allow_http": false, "allowed": false },
+    { "url": "https://127.0.0.1/api", "allow_http": false, "allowed": false },
+    { "url": "https://10.0.0.5/api", "allow_http": false, "allowed": false },
+    { "url": "http://169.254.169.254/latest", "allow_http": true, "allowed": false },
+    { "url": "https://[::1]/api", "allow_http": false, "allowed": false },
+    { "url": "https://93.184.216.34/", "allow_http": false, "allowed": true }
+  ],
+  "sha256": [
+    {
+      "input": "",
+      "expected": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "input": "hello norma",
+      "expected": "5ba598f367ded76f7ec9435773cd49b7ce3d5c35d8463f2f90777f9eec7266a6"
+    }
+  ],
+  "rrf": {
+    "channels": {
+      "fts": ["doc-b", "doc-a", "doc-b"],
+      "vec": ["doc-a", "doc-c"]
+    },
+    "weights": {
+      "fts": 1.0,
+      "vec": 2.0
+    },
+    "rrf_k": 60,
+    "limit": 2,
+    "expected_order": ["doc-a", "doc-c"],
+    "expected_top_score": 0.048915917503966156
+  },
+  "eval_metrics": {
+    "ranked": ["d2", "d1", "d3", "d1", "d4"],
+    "relevant": ["d1", "d3", "d5"],
+    "graded": {
+      "d1": 3.0,
+      "d3": 1.0,
+      "d5": 2.0
+    },
+    "k": 3,
+    "recall_at_k": 0.6666666666666666,
+    "precision_at_k": 0.6666666666666666,
+    "hit_rate_at_k": 1.0,
+    "mrr_at_k": 0.5,
+    "ndcg_binary_at_k": 0.5307212739772434,
+    "ndcg_graded_at_k": 0.5234343216411389,
+    "percentile_values": [10.0, 20.0, 30.0, 40.0],
+    "p50": 25.0,
+    "p95": 38.5
+  }
+}

@@ -25,6 +25,41 @@ All notable changes to `norma` are documented here. This project adheres to
   `EmbeddingClient`; `__enter__`/`__exit__` on `PostgresBackend`) and `orca.yaml` worktree
   cache setup.
 
+||||||| parent of e41e22f (feat(multi-lang,contracts): add Go/Rust/TS SDKs, v1 schemas/fixtures, and repository standards)
+- Multi-language engineering standards baseline: `standards/versions.toml`, canonical
+  config templates under `standards/templates/` (`.editorconfig`, `ruff.toml`,
+  `rustfmt.toml`, `cargo-lints.toml`, `golangci.yml`, `tsconfig.base.json`,
+  `.clang-format`, `.clang-tidy`, `checkstyle.xml`, `.ocamlformat`, `.shellcheckrc`,
+  `CLAUDE.md`), plus root `STANDARDS.md`, `FORMATTING.md`, `ROADMAP.md`, `CLAUDE.md`,
+  and unified `Makefile`.
+- Three-layer version management (`VERSION`, `VERSIONING.md`, `tools/release.py`,
+  `go/version.go`, `norma_core::VERSION`, `typescript/src/version.ts`, `[norma]` in
+  `standards/versions.toml`, and downstream `.norma.toml` tracking stamps) with dual Git
+  tag convention (`vX.Y.Z` + `go/vX.Y.Z`).
+- Agent-ready drop-in entry points: root `llms.txt`, reusable `skills/norma/SKILL.md`,
+  two-mode routing `AGENTS.md`, and unified zero-dependency CLI `tools/norma_cli.py`
+  (`manifest`, `doctor`, `audit`, `sync`, `hygiene`, `version`, `snippet` — all `--json`).
+- Zero-dependency cross-repo governance CLIs under `tools/`: `check_toolchains.py`,
+  `check_standards.py` (self-audit + 9-language `--target` repo audit + docstring/erasable-TS/
+  unsafe-safety/fixture invariant checks), `sync_standards.py` (dry-run-first template sync
+  and governance bootstrap), `check_formatting.py`, and `check_repo_hygiene.py`, guarded by
+  `tests/test_standards.py`.
+- Cross-language contract schema `envelope-v1.schema.json` and shared golden fixtures
+  (`contracts/fixtures/*-v1.json` + `primitives-v1.json`) verified identically across
+  Python, Go, Rust, and TypeScript test suites.
+- Zero-dependency primary-language foundation packages with full cross-language parity
+  (`contracts`, `blobs` CAS + `Envelope`, `security`, `web`, `retrieval`, `jobs`, `eval`):
+  - Go 1.26.2 module (`go/`, `module github.com/LiShuMing/norma/go`, `golangci-lint` v2, `-race`).
+  - Rust Edition 2021 / MSRV 1.94 workspace (`rust/crates/norma-core`, zero external crates,
+    `missing_docs` + `rustdoc -D warnings`).
+  - TypeScript Node `>=22.18` native package (`typescript/`, strict `tsconfig.json`, zero `node_modules`).
+
+### Changed
+- Aligned root `pyproject.toml` Ruff rules (`PLW1510`, `PLW1641`, `S110`, `S112`, LF,
+  `docstring-code-format`) and GitHub Actions CI matrix (Python `3.11`/`3.12`/`3.13` +
+  Go + Rust + TypeScript + standards/hygiene checks).
+
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

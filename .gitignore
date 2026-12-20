@@ -8,9 +8,14 @@ __pycache__/
 .local/
 dist/
 build/
+target/
+node_modules/
+rust/Cargo.lock
 *.db
 *.db-wal
 *.db-shm
+*.duckdb
 .env
 .env.*
+!.env.example
 .DS_Store

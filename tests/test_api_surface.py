@@ -21,19 +21,24 @@ EXPECTED_CORE_EXPORTS = frozenset(
         "AsyncEmbeddingProvider",
         "BackendNotFoundError",
         "BackendRegistry",
+        "BlobCorruptionError",
         "ChatMessage",
         "ChatProvider",
         "ChatResponse",
         "CheckpointRecord",
+        "CircuitOpenError",
         "CompositeStore",
+        "DecisionResponse",
         "Dialect",
         "EmbeddingProvider",
         "EmbeddingResponse",
+        "EnvelopeError",
         "FullTextBackend",
         "FullTextDocument",
         "FullTextHit",
         "GuardrailViolationError",
         "HybridHit",
+        "LockAcquisitionError",
         "MigrationError",
         "MigrationSpec",
         "NormaError",
@@ -100,11 +105,22 @@ EXPECTED_CONTRACTS = {
         "cursor",
         "updated_at",
     },
+    "envelope-v1.schema.json": {
+        "schema_version",
+        "kind",
+        "producer",
+        "created_at",
+        "provenance",
+        "payload_sha256",
+        "payload",
+    },
 }
 
 
 class TestApiSurface(unittest.TestCase):
     def test_public_core_exports_never_shrink(self) -> None:
+        root_version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(norma.__version__, root_version)
         exported = set(norma.__all__)
         missing = EXPECTED_CORE_EXPORTS - exported
         self.assertEqual(missing, set(), f"Missing public exports: {sorted(missing)}")

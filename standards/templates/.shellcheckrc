@@ -1,0 +1,6 @@
+# Canonical ShellCheck defaults (aligned with CI `shellcheck -S warning`).
+# Authoring baseline: `#!/usr/bin/env bash`, top-of-file purpose comment,
+# `set -euo pipefail` (for executable scripts), and double-quoted expansions.
+shell=bash
+external-sources=true
+enable=add-default-case,avoid-nullary-conditions

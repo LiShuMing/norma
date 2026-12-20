@@ -1,0 +1,18 @@
+# Canonical Go lint baseline (Go 1.26.2, golangci-lint v2, Effective Go).
+# Formatting: `gofmt -l .` must be empty.
+# Concurrency: all tests must pass `go test -race -count=1 ./...`.
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - errorlint
+    - contextcheck
+    - gocritic
+    - exhaustive
+    - unparam
+    - unused
+    - nilerr

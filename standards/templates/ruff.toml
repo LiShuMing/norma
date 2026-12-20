@@ -1,0 +1,37 @@
+# Canonical Ruff baseline (Python >= 3.11, CI 3.13, 100 columns).
+target-version = "py311"
+line-length = 100
+extend-exclude = [
+    ".local",
+    ".venv",
+    "build",
+    "build-*",
+    "dist",
+    "node_modules",
+    "target",
+    "thirdparty",
+    "vendor",
+    "*.ipynb",
+    "*.md",
+]
+
+[format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+docstring-code-format = true
+
+[lint]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "W",
+    "PLW1510",
+    "PLW1641",
+    "S110",
+    "S112",
+]

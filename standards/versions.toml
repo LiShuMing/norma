@@ -1,0 +1,119 @@
+# Single source of truth for Norma multi-language version pins and toolchain baselines.
+#
+# Downstream repositories inherit these versions and formatter/linter baselines
+# directly or audit compliance against them via `tools/check_standards.py` and
+# `tools/check_toolchains.py`.
+
+schema_version = 1
+
+[norma]
+version = "0.2.0"
+git_tag_prefix = "v"
+go_tag_prefix = "go/v"
+
+[policy]
+# Primary languages for all new engineering services, CLIs, libraries, and tools.
+primary_languages = ["python", "rust", "go", "typescript"]
+# Secondary / systems / reference / formal-methods languages supported by standards & templates.
+reference_languages = ["cpp", "c", "java", "ocaml", "lean4", "shell"]
+line_length = 100
+line_ending = "lf"
+charset = "utf-8"
+
+[versions]
+# Primary engineering languages
+python = "3.13"
+python_min = "3.11"
+python_ci = ["3.11", "3.12", "3.13"]
+ruff = "0.17.6"
+ruff_min = "0.17.0"
+mypy_min = "1.13"
+
+rust_edition = "2021"
+rust_msrv = "1.94"
+
+go = "1.26.2"
+golangci_lint_major = "2"
+golangci_lint_min = "2.0.0"
+
+node = "22"
+node_min = "22.18"
+node_ci = "24"
+typescript = "7.0.2"
+typescript_min = "5.8"
+
+# Reference / systems / learning languages
+cpp = "20"
+c = "11"
+cmake_min = "3.22"
+java = "21"
+java_min = "17"
+ocaml = "5.5.2"
+dune_min = "3.20"
+lean4 = "4.35.0"
+shellcheck_min = "0.9.0"
+
+[languages.python]
+tier = "primary"
+template = "standards/templates/ruff.toml"
+formatter = "ruff format"
+linter = "ruff check"
+typechecker = "mypy --strict"
+test_runner = "pytest / unittest"
+
+[languages.rust]
+tier = "primary"
+template = "standards/templates/rustfmt.toml"
+lint_template = "standards/templates/cargo-lints.toml"
+formatter = "cargo fmt --all -- --check"
+linter = "cargo clippy --all-targets -- -D warnings"
+test_runner = "cargo test --workspace"
+
+[languages.go]
+tier = "primary"
+template = "standards/templates/golangci.yml"
+formatter = "gofmt -l ."
+linter = "go vet ./... && golangci-lint run"
+test_runner = "go test -race -count=1 ./..."
+
+[languages.typescript]
+tier = "primary"
+template = "standards/templates/tsconfig.base.json"
+formatter = ".editorconfig (2-space, LF, UTF-8)"
+linter = "tsc --noEmit"
+test_runner = "node --test"
+
+[languages.cpp]
+tier = "reference"
+template = "standards/templates/.clang-format"
+lint_template = "standards/templates/.clang-tidy"
+formatter = "clang-format"
+linter = "clang-tidy + -Wall -Wextra -Wpedantic + ASAN/UBSAN/TSAN"
+test_runner = "ctest"
+
+[languages.java]
+tier = "reference"
+template = "standards/templates/checkstyle.xml"
+formatter = ".editorconfig (4-space, 100 cols)"
+linter = "checkstyle + javac -Xlint:all -Werror"
+test_runner = "junit5 / java -ea"
+
+[languages.ocaml]
+tier = "reference"
+template = "standards/templates/.ocamlformat"
+formatter = "ocamlformat"
+linter = "dune build (explicit .mli interfaces)"
+test_runner = "dune runtest"
+
+[languages.lean4]
+tier = "reference"
+formatter = "2-space standard Lean layout"
+linter = "lake build (-DwarningAsError=true, no sorry/admit/custom axioms)"
+test_runner = "lake exe"
+
+[languages.shell]
+tier = "reference"
+template = "standards/templates/.shellcheckrc"
+formatter = ".editorconfig (2-space .sh, tabs Makefile)"
+linter = "bash -n && shellcheck -S warning"
+test_runner = "shunit / unittest"

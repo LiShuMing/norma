@@ -1,0 +1,62 @@
+{
+  "schema": "recall-record-v1.schema.json",
+  "valid": [
+    {
+      "name": "provenance_bound_fact",
+      "record": {
+        "schema_version": 1,
+        "record_id": "rec-001",
+        "tenant_id": "default",
+        "namespace": "notes",
+        "kind": "fact",
+        "content": "WAL mode allows concurrent readers alongside one writer",
+        "evidence_refs": [
+          "doc:sqlite-wal#L12",
+          "chunk:abc123"
+        ],
+        "confidence": 0.95,
+        "metadata": {
+          "source": "manual"
+        },
+        "tombstone": false,
+        "origin": "local",
+        "source_machine_id": "local",
+        "created_at": "2026-01-15T10:00:00.000Z",
+        "updated_at": "2026-01-15T10:05:00.000Z"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "empty_content",
+      "reason": "content must be non-empty",
+      "record": {
+        "schema_version": 1,
+        "record_id": "rec-empty",
+        "namespace": "notes",
+        "content": "",
+        "evidence_refs": [
+          "doc:1"
+        ],
+        "created_at": "2026-01-15T10:00:00.000Z",
+        "updated_at": "2026-01-15T10:00:00.000Z"
+      }
+    },
+    {
+      "name": "confidence_out_of_range",
+      "reason": "confidence must be in [0.0, 1.0]",
+      "record": {
+        "schema_version": 1,
+        "record_id": "rec-conf",
+        "namespace": "notes",
+        "content": "Confidence exceeds bounds",
+        "evidence_refs": [
+          "doc:1"
+        ],
+        "confidence": 1.5,
+        "created_at": "2026-01-15T10:00:00.000Z",
+        "updated_at": "2026-01-15T10:00:00.000Z"
+      }
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "schema": "envelope-v1.schema.json",
+  "valid": [
+    {
+      "name": "verified_snapshot_envelope",
+      "record": {
+        "schema_version": 1,
+        "kind": "export.snapshot",
+        "producer": "norma-test",
+        "created_at": "2026-01-15T12:00:00.000Z",
+        "provenance": {
+          "source": "unit"
+        },
+        "payload_sha256": "96cf003acec04be853c94a80e7c4a7b6b6197156c7ec681a54424afc354a3a1d",
+        "payload": {
+          "count": 2,
+          "items": [
+            "alpha",
+            "beta"
+          ]
+        }
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "wrong_schema_version",
+      "reason": "schema_version must be 1",
+      "record": {
+        "schema_version": 2,
+        "kind": "export.snapshot",
+        "producer": "norma-test",
+        "created_at": "2026-01-15T12:00:00.000Z",
+        "provenance": {},
+        "payload_sha256": "96cf003acec04be853c94a80e7c4a7b6b6197156c7ec681a54424afc354a3a1d",
+        "payload": {
+          "count": 2,
+          "items": [
+            "alpha",
+            "beta"
+          ]
+        }
+      }
+    },
+    {
+      "name": "tampered_payload_sha256",
+      "reason": "payload_sha256 fails format or digest verification",
+      "record": {
+        "schema_version": 1,
+        "kind": "export.snapshot",
+        "producer": "norma-test",
+        "created_at": "2026-01-15T12:00:00.000Z",
+        "provenance": {},
+        "payload_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "payload": {
+          "count": 2,
+          "items": [
+            "alpha",
+            "beta"
+          ]
+        }
+      }
+    },
+    {
+      "name": "empty_kind",
+      "reason": "kind must be non-empty",
+      "record": {
+        "schema_version": 1,
+        "kind": "",
+        "producer": "norma-test",
+        "created_at": "2026-01-15T12:00:00.000Z",
+        "provenance": {},
+        "payload_sha256": "96cf003acec04be853c94a80e7c4a7b6b6197156c7ec681a54424afc354a3a1d",
+        "payload": {
+          "count": 2,
+          "items": [
+            "alpha",
+            "beta"
+          ]
+        }
+      }
+    }
+  ]
+}

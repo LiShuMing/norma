@@ -1,0 +1,60 @@
+{
+  "schema": "sync-watermark-v1.schema.json",
+  "valid": [
+    {
+      "name": "synced_stream_cursor",
+      "record": {
+        "schema_version": 1,
+        "stream_id": "items:main",
+        "tenant_id": "default",
+        "namespace": "default",
+        "source_machine_id": "node-a",
+        "cursor": "000042",
+        "content_hash": "sha256:abcdef0123456789",
+        "rows_synced": 128,
+        "metadata": {
+          "batch": 3
+        },
+        "updated_at": "2026-01-15T12:00:00.000Z"
+      }
+    },
+    {
+      "name": "initial_watermark_null_hash",
+      "record": {
+        "schema_version": 1,
+        "stream_id": "events:inbox",
+        "tenant_id": "default",
+        "namespace": "default",
+        "source_machine_id": "local",
+        "cursor": "",
+        "content_hash": null,
+        "rows_synced": 0,
+        "metadata": {},
+        "updated_at": "2026-01-15T12:05:00.000Z"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "empty_stream_id",
+      "reason": "stream_id must be non-empty",
+      "record": {
+        "schema_version": 1,
+        "stream_id": "",
+        "cursor": "1",
+        "updated_at": "2026-01-15T12:00:00.000Z"
+      }
+    },
+    {
+      "name": "negative_rows_synced",
+      "reason": "rows_synced must be >= 0",
+      "record": {
+        "schema_version": 1,
+        "stream_id": "items",
+        "cursor": "1",
+        "rows_synced": -5,
+        "updated_at": "2026-01-15T12:00:00.000Z"
+      }
+    }
+  ]
+}

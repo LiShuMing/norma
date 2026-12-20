@@ -1,0 +1,15 @@
+{
+  "name": "@norma/core",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "description": "Zero-dependency strict TypeScript foundation primitives and cross-language contracts for Norma",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "check": "npm run typecheck && npm test"
+  }
+}

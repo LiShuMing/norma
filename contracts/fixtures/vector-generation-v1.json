@@ -1,0 +1,85 @@
+{
+  "schema": "vector-generation-v1.schema.json",
+  "valid": [
+    {
+      "name": "active_generation_full",
+      "record": {
+        "schema_version": 1,
+        "generation_id": "gen-2026-001",
+        "tenant_id": "default",
+        "namespace": "docs",
+        "model_id": "text-embedding-3-small",
+        "dimension": 1536,
+        "metric": "cosine",
+        "chunker_version": "v1",
+        "status": "active",
+        "vector_count": 420,
+        "created_at": "2026-01-15T08:00:00.000Z",
+        "activated_at": "2026-01-15T08:01:30.000Z",
+        "source_machine_id": "node-a"
+      }
+    },
+    {
+      "name": "building_generation_null_activated_at",
+      "record": {
+        "schema_version": 1,
+        "generation_id": "gen-2026-002",
+        "tenant_id": "default",
+        "namespace": "default",
+        "model_id": "bge-m3",
+        "dimension": 1024,
+        "metric": "dot",
+        "chunker_version": "v2",
+        "status": "building",
+        "vector_count": 0,
+        "created_at": "2026-01-15T09:00:00.000Z",
+        "activated_at": null,
+        "source_machine_id": "local"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "wrong_schema_version",
+      "reason": "schema_version must be 1",
+      "record": {
+        "schema_version": 2,
+        "generation_id": "gen-bad",
+        "namespace": "default",
+        "model_id": "embed-v1",
+        "dimension": 128,
+        "metric": "cosine",
+        "status": "building",
+        "created_at": "2026-01-15T09:00:00.000Z"
+      }
+    },
+    {
+      "name": "zero_dimension",
+      "reason": "dimension must be >= 1",
+      "record": {
+        "schema_version": 1,
+        "generation_id": "gen-zero",
+        "namespace": "default",
+        "model_id": "embed-v1",
+        "dimension": 0,
+        "metric": "cosine",
+        "status": "building",
+        "created_at": "2026-01-15T09:00:00.000Z"
+      }
+    },
+    {
+      "name": "unsupported_metric",
+      "reason": "metric must be cosine, dot, or l2",
+      "record": {
+        "schema_version": 1,
+        "generation_id": "gen-metric",
+        "namespace": "default",
+        "model_id": "embed-v1",
+        "dimension": 128,
+        "metric": "hamming",
+        "status": "building",
+        "created_at": "2026-01-15T09:00:00.000Z"
+      }
+    }
+  ]
+}
