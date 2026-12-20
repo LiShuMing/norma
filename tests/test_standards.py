@@ -229,6 +229,34 @@ class TestStandardsAndTools(unittest.TestCase):
             findings = check_mod.audit_target_repo(repo)
             self.assertTrue(any(f.severity == "warn" and "0.0.1" in f.message for f in findings))
 
+            # Newer language pins (>= baseline) and nested [paths] must pass cleanly.
+            nested_go = repo / "services" / "worker"
+            nested_go.mkdir(parents=True)
+            (nested_go / "go.mod").write_text(
+                "module example.com/w\n\ngo 1.27.4\n", encoding="utf-8"
+            )
+            (nested_go / ".golangci.yml").write_text(
+                'version: "2"\nlinters:\n  enable:\n    - govet\n',
+                encoding="utf-8",
+            )
+            (repo / "package.json").write_text(
+                '{"name":"demo","engines":{"node":">=24.0.0"}}\n',
+                encoding="utf-8",
+            )
+            (repo / "tsconfig.json").write_text(
+                '{"compilerOptions":{"strict":true}}\n',
+                encoding="utf-8",
+            )
+            stamp_file.write_text(
+                "schema_version = 1\n"
+                f'norma_version = "{manifest["version"]}"\n'
+                'langs = ["python", "go", "typescript"]\n\n'
+                '[paths]\ngo = "services/worker"\n',
+                encoding="utf-8",
+            )
+            nested_findings = check_mod.audit_target_repo(repo)
+            self.assertEqual(nested_findings, [], f"unexpected findings: {nested_findings}")
+
         # Smoke test CLI JSON output directly as an external agent invokes it.
         out = subprocess.check_output(
             [sys.executable, str(TOOLS_DIR / "norma_cli.py"), "manifest", "--json"],

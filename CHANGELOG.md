@@ -5,6 +5,8 @@ All notable changes to `norma` are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
 ### Fixed
 - `CircuitBreaker.guard()` and `aguard()` now release `half_open` probe slots on
   `BaseException` / `asyncio.CancelledError` with epoch-guarded ABA protection, preventing

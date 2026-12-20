@@ -7,7 +7,7 @@
 schema_version = 1
 
 [norma]
-version = "0.2.0"
+version = "0.3.0"
 git_tag_prefix = "v"
 go_tag_prefix = "go/v"
 

@@ -72,16 +72,25 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
         raise
 
 
-def _render_norma_stamp(version: str, langs: list[str]) -> bytes:
+def _render_norma_stamp(
+    version: str,
+    langs: list[str],
+    paths: dict[str, str] | None = None,
+) -> bytes:
     langs_literal = ", ".join(f'"{lang}"' for lang in langs)
-    text = (
-        "# Declarative Norma standards tracking stamp.\n"
-        "# Audited automatically by `norma_cli.py audit --target <repo>`.\n"
-        "schema_version = 1\n"
-        f'norma_version = "{version}"\n'
-        f"langs = [{langs_literal}]\n"
-    )
-    return text.encode("utf-8")
+    lines = [
+        "# Declarative Norma standards tracking stamp.",
+        "# Audited automatically by `norma_cli.py audit --target <repo>`.",
+        "schema_version = 1",
+        f'norma_version = "{version}"',
+        f"langs = [{langs_literal}]",
+    ]
+    if paths:
+        lines.append("")
+        lines.append("[paths]")
+        for lang_key in sorted(paths):
+            lines.append(f'{lang_key} = "{paths[lang_key]}"')
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def plan_and_sync(
@@ -90,6 +99,7 @@ def plan_and_sync(
     *,
     init_governance: bool = False,
     write_stamp: bool = False,
+    lang_paths: dict[str, str] | None = None,
     apply: bool = False,
     templates_dir: Path = TEMPLATES_DIR,
 ) -> list[SyncAction]:
@@ -146,7 +156,7 @@ def plan_and_sync(
             else "0.0.0"
         )
         tracked_langs = [lang for lang in normalized if lang != "base"]
-        stamp_bytes = _render_norma_stamp(norma_version, tracked_langs)
+        stamp_bytes = _render_norma_stamp(norma_version, tracked_langs, lang_paths)
         stamp_dest = target / ".norma.toml"
         if stamp_dest.is_file():
             if stamp_dest.read_bytes() == stamp_bytes:
@@ -182,6 +192,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Write/update declarative .norma.toml tracking Norma version and languages",
     )
     parser.add_argument(
+        "--path",
+        action="append",
+        default=[],
+        help="Optional nested language subpath for .norma.toml [paths], e.g. --path go=llm-wiki",
+    )
+    parser.add_argument(
         "--apply",
         action="store_true",
         help="Write changes to disk (default is read-only dry-run)",
@@ -190,12 +206,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     langs = [item.strip() for item in args.langs.split(",") if item.strip()]
+    lang_paths: dict[str, str] = {}
+    for entry in args.path:
+        if "=" not in entry:
+            print(
+                f"sync-standards: invalid --path {entry!r} (expected lang=subdir)", file=sys.stderr
+            )
+            return 2
+        k, v = entry.split("=", 1)
+        lang_key = LANG_ALIASES.get(k.strip().lower(), k.strip().lower())
+        lang_paths[lang_key] = v.strip()
     try:
         actions = plan_and_sync(
             args.target.resolve(),
             langs,
             init_governance=args.init_governance,
             write_stamp=args.write_stamp,
+            lang_paths=lang_paths or None,
             apply=args.apply,
         )
     except (ValueError, FileNotFoundError, OSError) as exc:

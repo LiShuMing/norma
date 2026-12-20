@@ -5,4 +5,4 @@
 package norma
 
 // Version is the lockstep SemVer release version synchronized with repository root VERSION.
-const Version = "0.2.0"
+const Version = "0.3.0"

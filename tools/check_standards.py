@@ -65,6 +65,19 @@ EXPECTED_TEMPLATES = (
 
 NON_ERASABLE_TS_RE = re.compile(r"(?m)^\s*(?:export\s+)?(?:const\s+)?(?:enum|namespace)\s+\w+")
 RUST_UNSAFE_BLOCK_RE = re.compile(r"\bunsafe\s*\{")
+VERSION_NUM_RE = re.compile(r"(\d+(?:\.\d+)*)")
+
+
+def _version_at_least(raw: str, minimum: str) -> bool:
+    """Return True if the first numeric version in ``raw`` is semantically >= ``minimum``."""
+    m_got = VERSION_NUM_RE.search(raw)
+    m_min = VERSION_NUM_RE.search(minimum)
+    if not m_got or not m_min:
+        return False
+    got = tuple(int(part) for part in m_got.group(1).split("."))
+    want = tuple(int(part) for part in m_min.group(1).split("."))
+    width = max(len(got), len(want))
+    return got + (0,) * (width - len(got)) >= want + (0,) * (width - len(want))
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,44 +339,42 @@ def audit_python(target: Path, versions: dict[str, object]) -> list[Finding]:
     findings: list[Finding] = []
     pyproject = target / "pyproject.toml"
     ruff_toml = target / "ruff.toml"
+    required_rules = {"F", "I", "UP", "B", "SIM", "PLW1510", "PLW1641", "S110", "S112"}
+
+    def _check_ruff_table(cfg: dict[str, object], label: str) -> None:
+        if cfg.get("line-length") != 100:
+            findings.append(Finding("error", "python", f"{label} line-length must be 100"))
+        lint_tbl = cfg.get("lint", {})
+        select = set(lint_tbl.get("select", [])) if isinstance(lint_tbl, dict) else set()
+        missing_rules = sorted(required_rules - select)
+        if missing_rules:
+            findings.append(
+                Finding("error", "python", f"{label} lint missing rules: {missing_rules}")
+            )
 
     if pyproject.is_file():
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         req_py = str(data.get("project", {}).get("requires-python", ""))
         py_min = str(versions.get("python_min", "3.11"))
-        if req_py and py_min not in req_py:
+        if req_py and not _version_at_least(req_py, py_min):
             findings.append(
                 Finding(
                     "warn",
                     "python",
-                    f"pyproject.toml requires-python={req_py!r} does not reference {py_min}",
+                    f"pyproject.toml requires-python={req_py!r} is below baseline {py_min}",
                 )
             )
         ruff_cfg = data.get("tool", {}).get("ruff", {})
         if ruff_cfg:
-            if ruff_cfg.get("line-length") != 100:
-                findings.append(
-                    Finding("error", "python", "pyproject.toml [tool.ruff] line-length must be 100")
-                )
-            select = set(ruff_cfg.get("lint", {}).get("select", []))
-            required_rules = {"F", "I", "UP", "B", "SIM", "PLW1510", "PLW1641", "S110", "S112"}
-            missing_rules = sorted(required_rules - select)
-            if missing_rules:
-                findings.append(
-                    Finding(
-                        "error",
-                        "python",
-                        f"pyproject.toml [tool.ruff.lint] missing rules: {missing_rules}",
-                    )
-                )
-        elif not ruff_toml.is_file():
+            _check_ruff_table(ruff_cfg, "pyproject.toml [tool.ruff]")
+        elif ruff_toml.is_file():
+            _check_ruff_table(tomllib.loads(ruff_toml.read_text(encoding="utf-8")), "ruff.toml")
+        else:
             findings.append(
                 Finding("warn", "python", "no [tool.ruff] in pyproject.toml and no ruff.toml")
             )
     elif ruff_toml.is_file():
-        data = tomllib.loads(ruff_toml.read_text(encoding="utf-8"))
-        if data.get("line-length") != 100:
-            findings.append(Finding("error", "python", "ruff.toml line-length must be 100"))
+        _check_ruff_table(tomllib.loads(ruff_toml.read_text(encoding="utf-8")), "ruff.toml")
     else:
         findings.append(Finding("error", "python", "missing pyproject.toml or ruff.toml"))
     return findings
@@ -380,9 +391,9 @@ def audit_go(target: Path, versions: dict[str, object]) -> list[Finding]:
     match = re.search(r"(?m)^go\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*$", text)
     if not match:
         findings.append(Finding("error", "go", "go.mod missing `go <version>` directive"))
-    elif match.group(1) != expected_go:
+    elif not _version_at_least(match.group(1), expected_go):
         findings.append(
-            Finding("warn", "go", f"go.mod pins Go {match.group(1)} (standard: {expected_go})")
+            Finding("warn", "go", f"go.mod pins Go {match.group(1)} (below baseline {expected_go})")
         )
 
     lint_cfg = target / ".golangci.yml"
@@ -449,7 +460,7 @@ def audit_typescript(target: Path, versions: dict[str, object]) -> list[Finding]
         pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
         node_engine = str(pkg.get("engines", {}).get("node", ""))
         node_major = str(versions.get("node", "22"))
-        if node_major not in node_engine:
+        if not node_engine or not _version_at_least(node_engine, node_major):
             findings.append(
                 Finding(
                     "error",
@@ -628,9 +639,11 @@ def audit_target_repo(
         if not (target / req_file).is_file():
             findings.append(Finding("error", "governance", f"missing {req_file}"))
 
-    # Inspect optional downstream `.norma.toml` stamp for language list and version drift.
+    # Inspect optional downstream `.norma.toml` stamp for language list, custom subpaths, and drift.
     stamp_langs: list[str] = []
+    stamp_paths: dict[str, Path] = {}
     stamp_path = target / ".norma.toml"
+    aliases = {"ts": "typescript", "py": "python", "c++": "cpp", "sh": "shell"}
     if stamp_path.is_file():
         try:
             stamp = tomllib.loads(stamp_path.read_text(encoding="utf-8"))
@@ -642,6 +655,32 @@ def audit_target_repo(
             raw_stamp_langs = stamp.get("langs", [])
             if isinstance(raw_stamp_langs, list):
                 stamp_langs = [str(item) for item in raw_stamp_langs]
+            raw_paths = stamp.get("paths", {})
+            if isinstance(raw_paths, dict):
+                resolved_root = target.resolve()
+                for raw_lang, raw_rel in raw_paths.items():
+                    norm_lang = aliases.get(str(raw_lang).lower(), str(raw_lang).lower())
+                    rel = Path(str(raw_rel))
+                    if rel.is_absolute() or ".." in rel.parts:
+                        findings.append(
+                            Finding(
+                                "error",
+                                "stamp",
+                                f".norma.toml [paths] unsafe relative path {raw_rel!r}",
+                            )
+                        )
+                        continue
+                    candidate = (resolved_root / rel).resolve()
+                    if candidate == resolved_root or resolved_root in candidate.parents:
+                        stamp_paths[norm_lang] = candidate
+                    else:
+                        findings.append(
+                            Finding(
+                                "error",
+                                "stamp",
+                                f".norma.toml [paths] escapes target root: {raw_rel!r}",
+                            )
+                        )
             stamped_ver = str(stamp.get("norma_version", "")).strip()
             norma_table = manifest.get("norma", {})
             current_ver = (
@@ -657,35 +696,43 @@ def audit_target_repo(
                     )
                 )
 
-    aliases = {"ts": "typescript", "py": "python", "c++": "cpp", "sh": "shell"}
     if langs is not None:
         raw_langs = langs
     else:
-        raw_langs = list(dict.fromkeys([*stamp_langs, *detect_languages(target)]))
+        raw_langs = list(
+            dict.fromkeys([*stamp_langs, *stamp_paths.keys(), *detect_languages(target)])
+        )
     selected = [aliases.get(item.lower(), item.lower()) for item in raw_langs]
 
     for lang in selected:
         if lang == "python":
-            findings.extend(audit_python(target, versions))
+            findings.extend(audit_python(stamp_paths.get("python", target), versions))
         elif lang == "go":
-            go_dir = target if (target / "go.mod").is_file() else target / "go"
+            go_dir = stamp_paths.get(
+                "go", target if (target / "go.mod").is_file() else target / "go"
+            )
             findings.extend(audit_go(go_dir, versions))
         elif lang == "rust":
-            rust_dir = target if (target / "Cargo.toml").is_file() else target / "rust"
+            rust_dir = stamp_paths.get(
+                "rust", target if (target / "Cargo.toml").is_file() else target / "rust"
+            )
             findings.extend(audit_rust(rust_dir, versions))
         elif lang == "typescript":
-            ts_dir = target if (target / "tsconfig.json").is_file() else target / "typescript"
+            ts_dir = stamp_paths.get(
+                "typescript",
+                target if (target / "tsconfig.json").is_file() else target / "typescript",
+            )
             findings.extend(audit_typescript(ts_dir, versions))
         elif lang == "cpp":
-            findings.extend(audit_cpp(target))
+            findings.extend(audit_cpp(stamp_paths.get("cpp", target)))
         elif lang == "java":
-            findings.extend(audit_java(target))
+            findings.extend(audit_java(stamp_paths.get("java", target)))
         elif lang == "ocaml":
-            findings.extend(audit_ocaml(target, versions))
+            findings.extend(audit_ocaml(stamp_paths.get("ocaml", target), versions))
         elif lang == "lean4":
-            findings.extend(audit_lean4(target, versions))
+            findings.extend(audit_lean4(stamp_paths.get("lean4", target), versions))
         elif lang == "shell":
-            findings.extend(audit_shell(target))
+            findings.extend(audit_shell(stamp_paths.get("shell", target)))
         else:
             findings.append(Finding("error", "cli", f"unknown language {lang!r}"))
     return findings
