@@ -342,6 +342,8 @@ class SQLiteVectorBackend:
                 f"DELETE FROM {_GENERATIONS_TABLE} WHERE generation_id = ?",
                 (generation_id,),
             )
+            if self._has_sqlite_vec:
+                conn.execute(f"DROP TABLE IF EXISTS {vec0_table_name(generation_id)}")
         return True
 
     def list_generations(self, *, namespace: str | None = None) -> list[VectorGeneration]:
@@ -572,59 +574,59 @@ class SQLiteVectorBackend:
         fd, tmp_path = tempfile.mkstemp(prefix=".norma-vsnap-", suffix=".db", dir=dest.parent)
         os.close(fd)
         staging = Path(tmp_path)
-        conn = sqlite3.connect(str(staging))
         try:
-            with conn:
-                conn.execute(
-                    """
-                    CREATE TABLE metadata (
-                        format TEXT NOT NULL,
-                        generation_id TEXT NOT NULL,
-                        model_id TEXT NOT NULL,
-                        dimension INTEGER NOT NULL,
-                        metric TEXT NOT NULL,
-                        count INTEGER NOT NULL
-                    )
-                    """
-                )
-                conn.execute(
-                    """
-                    CREATE TABLE vectors (
-                        record_id TEXT PRIMARY KEY,
-                        parent_id TEXT,
-                        version TEXT NOT NULL,
-                        metadata_json TEXT NOT NULL,
-                        values_blob BLOB NOT NULL
-                    )
-                    """
-                )
-                conn.execute(
-                    "INSERT INTO metadata VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        SNAPSHOT_FORMAT,
-                        gen.generation_id,
-                        gen.model_id,
-                        gen.dimension,
-                        gen.metric,
-                        len(rows),
-                    ),
-                )
-                conn.executemany(
-                    "INSERT INTO vectors VALUES (?, ?, ?, ?, ?)",
-                    [
-                        (
-                            r["record_id"],
-                            r["parent_id"],
-                            r["version"],
-                            r["metadata_json"],
-                            r["values_blob"],
+            conn = sqlite3.connect(str(staging))
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE metadata (
+                            format TEXT NOT NULL,
+                            generation_id TEXT NOT NULL,
+                            model_id TEXT NOT NULL,
+                            dimension INTEGER NOT NULL,
+                            metric TEXT NOT NULL,
+                            count INTEGER NOT NULL
                         )
-                        for r in rows
-                    ],
-                )
-        finally:
-            conn.close()
-        try:
+                        """
+                    )
+                    conn.execute(
+                        """
+                        CREATE TABLE vectors (
+                            record_id TEXT PRIMARY KEY,
+                            parent_id TEXT,
+                            version TEXT NOT NULL,
+                            metadata_json TEXT NOT NULL,
+                            values_blob BLOB NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        "INSERT INTO metadata VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            SNAPSHOT_FORMAT,
+                            gen.generation_id,
+                            gen.model_id,
+                            gen.dimension,
+                            gen.metric,
+                            len(rows),
+                        ),
+                    )
+                    conn.executemany(
+                        "INSERT INTO vectors VALUES (?, ?, ?, ?, ?)",
+                        [
+                            (
+                                r["record_id"],
+                                r["parent_id"],
+                                r["version"],
+                                r["metadata_json"],
+                                r["values_blob"],
+                            )
+                            for r in rows
+                        ],
+                    )
+            finally:
+                conn.close()
             os.link(staging, dest)
         finally:
             staging.unlink(missing_ok=True)

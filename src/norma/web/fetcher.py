@@ -63,14 +63,14 @@ class CachedHttpFetcher:
         self._allow_http = allow_http
         self._breaker = breaker
         self._clock = clock
+        if self._cache is not None:
+            self._ensure_cache_table()
         self._client = httpx.Client(
             timeout=timeout_s,
             headers={"User-Agent": user_agent},
             follow_redirects=False,
             transport=transport,
         )
-        if self._cache is not None:
-            self._ensure_cache_table()
 
     def _ensure_cache_table(self) -> None:
         assert self._cache is not None

@@ -109,6 +109,20 @@ class TestMicrokernel(unittest.TestCase):
         self.assertEqual(default_store.closed, 1)
         self.assertEqual(trace_store.closed, 1)
 
+    def test_composite_store_close_all_closes_remaining_backends_on_error(self) -> None:
+        class _FailingClosable(_Closable):
+            def close(self) -> None:
+                super().close()
+                raise RuntimeError("close failed")
+
+        bad_default = _FailingClosable("default")
+        good_domain = _Closable("traces")
+        cs = CompositeStore(bad_default, {"traces": good_domain})
+        with self.assertRaises(RuntimeError):
+            cs.close_all()
+        self.assertEqual(bad_default.closed, 1)
+        self.assertEqual(good_domain.closed, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

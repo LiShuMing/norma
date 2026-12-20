@@ -20,7 +20,8 @@ _BLOCKED_HOSTS: frozenset[str] = frozenset(
 
 def _check_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, url: str) -> None:
     if (
-        addr.is_private
+        not addr.is_global
+        or addr.is_private
         or addr.is_loopback
         or addr.is_link_local
         or addr.is_multicast

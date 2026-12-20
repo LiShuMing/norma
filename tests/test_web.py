@@ -97,6 +97,14 @@ class TestWeb(unittest.TestCase):
             with self.assertRaises(GuardrailViolationError):
                 fetcher.fetch("https://example.com/huge")
 
+    def test_cached_http_fetcher_fails_cleanly_on_closed_cache_backend(self) -> None:
+        from norma.core import NormaError
+
+        db = SQLiteBackend(":memory:")
+        db.close()
+        with self.assertRaises(NormaError):
+            CachedHttpFetcher(db)
+
 
 if __name__ == "__main__":
     unittest.main()

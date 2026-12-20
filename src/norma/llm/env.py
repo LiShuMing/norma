@@ -144,17 +144,24 @@ def load_llm_env(
     """
     source_env = os.environ if base_environ is None else base_environ
     from_file: dict[str, str] = {}
-    extra_models: dict[str, tuple[str, str]] = {}
+    file_extra_models: dict[str, tuple[str, str]] = {}
     if read_file:
         path = Path(env_file).expanduser() if env_file is not None else (Path.home() / ".env")
-        from_file, extra_models = _parse_allowlisted_dotenv(path)
+        from_file, file_extra_models = _parse_allowlisted_dotenv(path)
 
-    # Also pick up LLM_MODEL_* from process environment if present.
+    # Pick up LLM_MODEL_* from process environment and merge respecting file_overrides_env.
+    env_extra_models: dict[str, tuple[str, str]] = {}
     for key, raw_val in sorted(source_env.items()):
         if key.startswith("LLM_MODEL_") and key != "LLM_MODEL" and raw_val.strip():
             parts = [part.strip() for part in raw_val.split(",")]
             if len(parts) >= 2 and parts[0] and parts[1]:
-                extra_models[parts[0]] = (parts[1], parts[2] if len(parts) > 2 else "")
+                env_extra_models[parts[0]] = (parts[1], parts[2] if len(parts) > 2 else "")
+
+    extra_models: dict[str, tuple[str, str]] = (
+        {**env_extra_models, **file_extra_models}
+        if file_overrides_env
+        else {**file_extra_models, **env_extra_models}
+    )
 
     def _get(key: str) -> str | None:
         env_val = source_env.get(key)

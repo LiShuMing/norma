@@ -88,6 +88,7 @@ class SQLiteBackend:
         self._closed = False
         self._writer_lock = threading.RLock()
         self._tx_depth = 0
+        self._tx_owner: int | None = None
         self._reader_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(
             maxsize=max(1, config.reader_pool_size)
         )
@@ -105,18 +106,22 @@ class SQLiteBackend:
             read_only=config.read_only,
             busy_timeout_ms=config.busy_timeout_ms,
         )
-        self._fts5_enabled = _detect_fts5(self._writer)
-        self._sqlite_version = sqlite3.sqlite_version_info
+        try:
+            self._fts5_enabled = _detect_fts5(self._writer)
+            self._sqlite_version = sqlite3.sqlite_version_info
 
-        # Pre-warm reader pool for file-backed databases.
-        if self._resolved_path is not None:
-            for _ in range(max(1, config.reader_pool_size)):
-                reader = self._open_raw_connection(
-                    read_only=True,
-                    busy_timeout_ms=config.busy_timeout_ms,
-                )
-                self._all_readers.append(reader)
-                self._reader_pool.put(reader)
+            # Pre-warm reader pool for file-backed databases.
+            if self._resolved_path is not None:
+                for _ in range(max(1, config.reader_pool_size)):
+                    reader = self._open_raw_connection(
+                        read_only=True,
+                        busy_timeout_ms=config.busy_timeout_ms,
+                    )
+                    self._all_readers.append(reader)
+                    self._reader_pool.put(reader)
+        except BaseException:
+            self._close_handles()
+            raise
 
     @property
     def path(self) -> Path | None:
@@ -145,12 +150,16 @@ class SQLiteBackend:
                 check_same_thread=False,
                 isolation_level=None,
             )
-        configure_sqlite_connection(
-            conn,
-            self._config,
-            query_only=read_only,
-            busy_timeout_ms=busy_timeout_ms,
-        )
+        try:
+            configure_sqlite_connection(
+                conn,
+                self._config,
+                query_only=read_only,
+                busy_timeout_ms=busy_timeout_ms,
+            )
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     def capabilities(self) -> StorageCapabilities:
@@ -208,7 +217,7 @@ class SQLiteBackend:
     ) -> list[dict[str, Any]]:
         """Execute a read query on a pooled reader (or writer inside an active transaction)."""
         self._ensure_open()
-        if self._resolved_path is None or self._tx_depth > 0:
+        if self._resolved_path is None or self._tx_owner == threading.get_ident():
             with self._writer_lock:
                 rows = self._writer.execute(sql, params).fetchall()
                 return [dict(row) for row in rows]
@@ -226,6 +235,7 @@ class SQLiteBackend:
         with self._writer_lock:
             if self._tx_depth == 0:
                 self._writer.execute("BEGIN IMMEDIATE")
+                self._tx_owner = threading.get_ident()
             else:
                 self._writer.execute(f"SAVEPOINT norma_sp_{self._tx_depth}")
             self._tx_depth += 1
@@ -234,7 +244,9 @@ class SQLiteBackend:
             except BaseException:
                 self._tx_depth -= 1
                 if self._tx_depth == 0:
-                    self._writer.execute("ROLLBACK")
+                    self._tx_owner = None
+                    if self._writer.in_transaction:
+                        self._writer.execute("ROLLBACK")
                 else:
                     self._writer.execute(f"ROLLBACK TO SAVEPOINT norma_sp_{self._tx_depth}")
                     self._writer.execute(f"RELEASE SAVEPOINT norma_sp_{self._tx_depth}")
@@ -242,6 +254,7 @@ class SQLiteBackend:
             else:
                 self._tx_depth -= 1
                 if self._tx_depth == 0:
+                    self._tx_owner = None
                     self._writer.execute("COMMIT")
                 else:
                     self._writer.execute(f"RELEASE SAVEPOINT norma_sp_{self._tx_depth}")
@@ -280,18 +293,21 @@ class SQLiteBackend:
         fd, tmp_name = tempfile.mkstemp(prefix=".norma-backup-", suffix=".db", dir=target.parent)
         os.close(fd)
         staging = Path(tmp_name)
-        dst_conn = sqlite3.connect(str(staging))
+        dst_conn: sqlite3.Connection | None = None
         try:
+            dst_conn = sqlite3.connect(str(staging))
             with self._writer_lock:
                 self._writer.backup(dst_conn, pages=pages)
             check = dst_conn.execute("PRAGMA integrity_check").fetchone()
             if not check or check[0] != "ok":
                 raise NormaError(f"backup database failed integrity_check: {check!r}")
             dst_conn.close()
+            dst_conn = None
             os.replace(staging, target)
             return target
         except BaseException:
-            dst_conn.close()
+            if dst_conn is not None:
+                dst_conn.close()
             staging.unlink(missing_ok=True)
             raise
 

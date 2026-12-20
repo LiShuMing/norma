@@ -212,6 +212,12 @@ class PostgresBackend:
             self._pool.close()
             self._closed = True
 
+    def __enter__(self) -> PostgresBackend:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
 
 def open_postgres_from_uri(uri: str, **kwargs: Any) -> PostgresBackend:
     """Factory registered on :data:`default_registry` for ``postgresql://`` / ``postgres://``."""

@@ -45,6 +45,7 @@ class CompositeStore:
     def close_all(self) -> None:
         """Close every distinct backend instance managed by this composite store."""
         seen: set[int] = set()
+        first_error: BaseException | None = None
         for backend in [self._default, *self._domains.values()]:
             obj_id = id(backend)
             if obj_id in seen:
@@ -52,7 +53,13 @@ class CompositeStore:
             seen.add(obj_id)
             close_fn = getattr(backend, "close", None)
             if callable(close_fn):
-                close_fn()
+                try:
+                    close_fn()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def __enter__(self) -> CompositeStore:
         return self

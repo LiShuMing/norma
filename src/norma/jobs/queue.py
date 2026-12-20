@@ -174,57 +174,58 @@ class SQLiteJobQueue:
 
         now = self._clock()
         with self._backend.transaction() as conn:
-            row = conn.execute(
-                f"""
-                SELECT * FROM {_JOBS_TABLE}
-                WHERE queue = ?
-                  AND (
-                    (status = 'pending' AND available_at <= ?)
-                    OR (status = 'leased' AND lease_until IS NOT NULL AND lease_until <= ?)
-                  )
-                ORDER BY available_at ASC, created_at ASC, job_id ASC
-                LIMIT 1
-                """,
-                (queue, now, now),
-            ).fetchone()
-            if row is None:
-                return None
+            while True:
+                row = conn.execute(
+                    f"""
+                    SELECT * FROM {_JOBS_TABLE}
+                    WHERE queue = ?
+                      AND (
+                        (status = 'pending' AND available_at <= ?)
+                        OR (status = 'leased' AND lease_until IS NOT NULL AND lease_until <= ?)
+                      )
+                    ORDER BY available_at ASC, created_at ASC, job_id ASC
+                    LIMIT 1
+                    """,
+                    (queue, now, now),
+                ).fetchone()
+                if row is None:
+                    return None
 
-            job_id = str(row["job_id"])
-            next_attempts = int(row["attempts"]) + 1
-            if next_attempts > int(row["max_attempts"]):
+                job_id = str(row["job_id"])
+                next_attempts = int(row["attempts"]) + 1
+                if next_attempts > int(row["max_attempts"]):
+                    conn.execute(
+                        f"""
+                        UPDATE {_JOBS_TABLE}
+                        SET status = 'dead',
+                            lease_until = NULL,
+                            worker_id = NULL,
+                            last_error = COALESCE(last_error, 'lease expired past max_attempts'),
+                            updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (now, job_id),
+                    )
+                    continue
+
                 conn.execute(
                     f"""
                     UPDATE {_JOBS_TABLE}
-                    SET status = 'dead',
-                        lease_until = NULL,
-                        worker_id = NULL,
-                        last_error = COALESCE(last_error, 'lease expired past max_attempts'),
+                    SET status = 'leased',
+                        attempts = ?,
+                        worker_id = ?,
+                        lease_until = ?,
                         updated_at = ?
                     WHERE job_id = ?
                     """,
-                    (now, job_id),
+                    (next_attempts, worker_id, now + lease_seconds, now, job_id),
                 )
-                return None
-
-            conn.execute(
-                f"""
-                UPDATE {_JOBS_TABLE}
-                SET status = 'leased',
-                    attempts = ?,
-                    worker_id = ?,
-                    lease_until = ?,
-                    updated_at = ?
-                WHERE job_id = ?
-                """,
-                (next_attempts, worker_id, now + lease_seconds, now, job_id),
-            )
-            updated = conn.execute(
-                f"SELECT * FROM {_JOBS_TABLE} WHERE job_id = ?",
-                (job_id,),
-            ).fetchone()
-            assert updated is not None
-            return self._row_to_job(dict(updated))
+                updated = conn.execute(
+                    f"SELECT * FROM {_JOBS_TABLE} WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                assert updated is not None
+                return self._row_to_job(dict(updated))
 
     def heartbeat(
         self,

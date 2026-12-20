@@ -421,6 +421,21 @@ class TestAgentLayer(unittest.TestCase):
             self.assertEqual(alt.base_url, "https://alt.invalid/v1")
             self.assertEqual(alt.api_key, "alt-placeholder")
 
+            # file_overrides_env=True must also let dotenv LLM_MODEL_* win over process env.
+            cfg_file_wins = load_llm_env(
+                env_path,
+                base_environ={
+                    "LLM_MODEL": "env-override",
+                    "LLM_MODEL_1": "model-alt,https://env-alt.invalid/v1,env-key",
+                },
+                file_overrides_env=True,
+            )
+            self.assertEqual(cfg_file_wins.model, "model-primary")
+            self.assertEqual(
+                cfg_file_wins.resolved_for_model("model-alt").base_url,
+                "https://alt.invalid/v1",
+            )
+
             diag = inspect_llm_env(env_path, base_environ={})
             self.assertTrue(diag["env_llm_ready"])
             self.assertEqual(diag["env_llm_endpoint_scope"], "remote")
@@ -525,13 +540,12 @@ class TestAgentLayer(unittest.TestCase):
             self.assertEqual(calls - before, 1)
 
         async def _check_async() -> None:
-            async_provider = AsyncOpenAICompatibleProvider(
+            async with AsyncOpenAICompatibleProvider(
                 base_url="https://mock.local/v1",
                 api_key="test-placeholder",
                 trust_env=False,
                 transport=httpx.MockTransport(handler),
-            )
-            try:
+            ) as async_provider:
                 models = await async_provider.list_models()
                 self.assertEqual([m["id"] for m in models], ["m-next"])
                 dec = await async_provider.complete_systemone(
@@ -539,8 +553,9 @@ class TestAgentLayer(unittest.TestCase):
                     {"cls": {"type": "noul", "instructions": "urgent?"}},
                 )
                 self.assertEqual(dec.input_tokens, 42)
-            finally:
-                await async_provider.aclose()
+                async with AsyncEmbeddingClient(async_provider) as emb_client:
+                    self.assertIsNotNone(emb_client)
+            self.assertTrue(async_provider._client.is_closed)
 
         asyncio.run(_check_async())
 

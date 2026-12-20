@@ -5,6 +5,26 @@ All notable changes to `norma` are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `CircuitBreaker.guard()` and `aguard()` now release `half_open` probe slots on
+  `BaseException` / `asyncio.CancelledError` with epoch-guarded ABA protection, preventing
+  permanent half-open probe capacity exhaustion after task cancellation.
+- `SQLiteBackend.query()` now tracks transaction thread ownership so concurrent WAL readers
+  use the reader pool without blocking on an active writer transaction; connection and staging
+  file cleanup on initialization, backup, and vector snapshot errors is now leak-free.
+- `SQLiteJobQueue.lease()` now continues past expired jobs that exceed `max_attempts` after
+  dead-lettering them, avoiding starvation of subsequent due jobs.
+- `validate_public_http_url()` now blocks non-global IP ranges such as RFC 6598 shared
+  address space (`100.64.0.0/10`) in addition to private/loopback/link-local ranges.
+- `CompositeStore.close_all()` now closes all remaining distinct backends even if one raises.
+- `load_llm_env()` now respects `file_overrides_env=True` when merging `LLM_MODEL_*` entries.
+
+### Added
+- Context-manager symmetry (`__aenter__`/`__aexit__` on `AsyncOpenAICompatibleProvider`,
+  `AsyncAnthropicProvider`, and `AsyncEmbeddingClient`; `close`/`__enter__`/`__exit__` on
+  `EmbeddingClient`; `__enter__`/`__exit__` on `PostgresBackend`) and `orca.yaml` worktree
+  cache setup.
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

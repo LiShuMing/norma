@@ -71,6 +71,10 @@ class TestSecurity(unittest.TestCase):
             validate_public_http_url("http://example.com/docs", allow_http=True),
             "http://example.com/docs",
         )
+        self.assertEqual(
+            validate_public_http_url("https://93.184.216.34/docs"),
+            "https://93.184.216.34/docs",
+        )
         blocked = [
             "http://example.com/docs",  # http disallowed by default
             "file:///etc/passwd",
@@ -78,9 +82,13 @@ class TestSecurity(unittest.TestCase):
             "https://localhost/admin",
             "https://127.0.0.1/status",
             "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/cgnat",
+            "https://100.100.100.200/latest/meta-data/",
             "https://10.0.0.1/internal",
             "https://192.168.1.5/",
             "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:100.100.100.200]/",
             "https://metadata.google.internal/",
             "https://service.internal/api",
         ]

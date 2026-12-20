@@ -167,6 +167,66 @@ class TestSQLiteEngine(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_concurrent_reader_uses_pool_while_writer_holds_transaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "concurrent.db"
+            with SQLiteBackend(db_path) as db:
+                db.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v INTEGER)")
+                db.execute("INSERT INTO kv VALUES ('committed', 1)")
+
+                in_tx = threading.Event()
+                release_tx = threading.Event()
+                writer_errors: list[Exception] = []
+
+                def writer() -> None:
+                    try:
+                        with db.transaction() as conn:
+                            conn.execute("INSERT INTO kv VALUES ('uncommitted', 2)")
+                            # Writer thread sees its own uncommitted row via writer connection.
+                            own_rows = db.query("SELECT k FROM kv ORDER BY k")
+                            if len(own_rows) != 2:
+                                raise AssertionError(f"expected 2 rows in tx, got {own_rows}")
+                            in_tx.set()
+                            if not release_tx.wait(timeout=3.0):
+                                raise TimeoutError("reader blocked on writer transaction")
+                    except Exception as exc:  # pragma: no cover
+                        writer_errors.append(exc)
+                        in_tx.set()
+
+                t = threading.Thread(target=writer)
+                t.start()
+                self.assertTrue(in_tx.wait(timeout=3.0))
+                try:
+                    # Concurrent reader thread must read committed snapshot via reader pool
+                    # without blocking on the active writer transaction lock.
+                    rows = db.query("SELECT k, v FROM kv ORDER BY k")
+                    self.assertEqual(rows, [{"k": "committed", "v": 1}])
+                finally:
+                    release_tx.set()
+                    t.join(timeout=3.0)
+
+                self.assertEqual(writer_errors, [])
+                self.assertEqual(len(db.query("SELECT k FROM kv")), 2)
+
+    def test_export_snapshot_cleans_staging_file_on_write_error(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "store.db"
+            snap_path = Path(tmp) / "broken.snapshot.db"
+            with SQLiteBackend(db_path) as db:
+                vec = SQLiteVectorBackend(db)
+                vec.create_generation(model_id="embed-v1", dimension=2, generation_id="g1")
+                with (
+                    patch(
+                        "norma.retrieval.vector.sqlite3.connect", side_effect=OSError("disk full")
+                    ),
+                    self.assertRaises(OSError),
+                ):
+                    vec.export_snapshot("g1", snap_path)
+                leftovers = list(Path(tmp).glob(".norma-vsnap-*"))
+                self.assertEqual(leftovers, [])
+
 
 if __name__ == "__main__":
     unittest.main()

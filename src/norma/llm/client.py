@@ -286,7 +286,9 @@ def _build_anthropic_payload(
     max_tokens: int | None,
     extra_body: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    system_parts = [str(m.content) for m in messages if m.role == "system"]
+    system_parts = [
+        str(m.content) for m in messages if m.role == "system" and m.content is not None
+    ]
     chat_msgs = [
         {
             "role": "assistant" if m.role == "assistant" else "user",
@@ -590,6 +592,12 @@ class AsyncOpenAICompatibleProvider:
         if self._own_client:
             await self._client.aclose()
 
+    async def __aenter__(self) -> AsyncOpenAICompatibleProvider:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
 
 class AnthropicProvider:
     """Pooled sync ``httpx`` provider for Anthropic Messages API (``/v1/messages``)."""
@@ -713,6 +721,12 @@ class AsyncAnthropicProvider:
     async def aclose(self) -> None:
         if self._own_client:
             await self._client.aclose()
+
+    async def __aenter__(self) -> AsyncAnthropicProvider:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
 
 
 def _record_chat_usage(
@@ -1355,6 +1369,18 @@ class EmbeddingClient:
             cache_hit=all_cached,
         )
 
+    def close(self) -> None:
+        """Close the underlying provider transport if it exposes ``close()``."""
+        closer = getattr(self._provider, "close", None)
+        if callable(closer):
+            closer()
+
+    def __enter__(self) -> EmbeddingClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
 
 class AsyncEmbeddingClient:
     """Batched async embedding client with per-text content-hash caching."""
@@ -1455,3 +1481,17 @@ class AsyncEmbeddingClient:
             input_tokens=total_tokens,
             cache_hit=all_cached,
         )
+
+    async def aclose(self) -> None:
+        """Close the underlying async provider transport if it exposes ``aclose()``."""
+        closer = getattr(self._provider, "aclose", None)
+        if callable(closer):
+            result = closer()
+            if inspect.isawaitable(result):
+                await result
+
+    async def __aenter__(self) -> AsyncEmbeddingClient:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
