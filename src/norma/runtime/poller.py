@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -16,6 +17,7 @@ class PollSummary:
     succeeded: int
     failed: int
     stopped_by_error_limit: bool
+    skipped: int = 0
 
 
 class BoundedPoller:
@@ -27,8 +29,10 @@ class BoundedPoller:
         *,
         interval_s: float = 1.0,
         max_consecutive_errors: int = 5,
-        sleep_fn: Callable[[float], None] = time.sleep,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
+        if not math.isfinite(interval_s):
+            raise ValueError("interval_s must be finite")
         self._callback = callback
         self._interval_s = max(0.0, interval_s)
         self._max_consecutive_errors = max(1, max_consecutive_errors)
@@ -55,6 +59,7 @@ class BoundedPoller:
         ticks = 0
         succeeded = 0
         failed = 0
+        skipped = 0
         consecutive_errors = 0
         stopped_by_error = False
 
@@ -63,9 +68,12 @@ class BoundedPoller:
                 break
             ticks += 1
             try:
-                self.run_once()
-                succeeded += 1
-                consecutive_errors = 0
+                executed = self.run_once()
+                if executed:
+                    succeeded += 1
+                    consecutive_errors = 0
+                else:
+                    skipped += 1
             except Exception:
                 failed += 1
                 consecutive_errors += 1
@@ -75,11 +83,16 @@ class BoundedPoller:
             if self._stop_event.is_set():
                 break
             if max_ticks is None or ticks < max_ticks:
-                self._sleep(self._interval_s)
+                if self._sleep is None or self._sleep is time.sleep:
+                    if self._stop_event.wait(self._interval_s):
+                        break
+                else:
+                    self._sleep(self._interval_s)
 
         return PollSummary(
             ticks=ticks,
             succeeded=succeeded,
             failed=failed,
             stopped_by_error_limit=stopped_by_error,
+            skipped=skipped,
         )

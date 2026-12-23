@@ -4,11 +4,75 @@ from __future__ import annotations
 
 import logging
 import re
+import traceback
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 _REDACTED = "[REDACTED]"
+_PEM_BEGIN = "-----BEGIN "
+_PEM_END = "-----END "
+_PEM_KEY_SUFFIX = "PRIVATE KEY"
+_PEM_TRAILER = "-----"
+_PEM_LABEL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
+_PEM_PRIVATE_KEY_PATTERN = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+
+
+def _match_pem_marker_end(text: str, start: int, prefix: str) -> int | None:
+    """Return end index of a ``-----{BEGIN|END} [A-Z0-9 ]*PRIVATE KEY-----`` marker."""
+    label_start = start + len(prefix)
+    j = label_start
+    n = len(text)
+    while j < n and text[j] in _PEM_LABEL_CHARS:
+        j += 1
+    if text[label_start:j].endswith(_PEM_KEY_SUFFIX) and text.startswith(_PEM_TRAILER, j):
+        return j + len(_PEM_TRAILER)
+    return None
+
+
+def _find_next_pem_footer_end(text: str, pos: int) -> int | None:
+    """Return end index of the next valid ``-----END [A-Z0-9 ]*PRIVATE KEY-----`` marker."""
+    search = pos
+    while True:
+        end_idx = text.find(_PEM_END, search)
+        if end_idx == -1:
+            return None
+        footer_end = _match_pem_marker_end(text, end_idx, _PEM_END)
+        if footer_end is not None:
+            return footer_end
+        search = end_idx + len(_PEM_END)
+
+
+def _redact_pem_blocks(text: str, replacement: str) -> str:
+    """Linear-time ``O(n)`` replacement of PEM private-key blocks without regex backtracking."""
+    if _PEM_BEGIN not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        begin_idx = text.find(_PEM_BEGIN, pos)
+        if begin_idx == -1:
+            out.append(text[pos:])
+            break
+        header_end = _match_pem_marker_end(text, begin_idx, _PEM_BEGIN)
+        if header_end is None:
+            advance = begin_idx + len(_PEM_BEGIN)
+            out.append(text[pos:advance])
+            pos = advance
+            continue
+        footer_end = _find_next_pem_footer_end(text, header_end)
+        if footer_end is None:
+            # No closing PRIVATE KEY footer exists anywhere in the remaining text.
+            out.append(text[pos:])
+            break
+        out.append(text[pos:begin_idx])
+        out.append(replacement)
+        pos = footer_end
+    return "".join(out)
+
 
 DEFAULT_SENSITIVE_KEYS: frozenset[str] = frozenset(
     {
@@ -41,9 +105,7 @@ class RedactionRule:
 DEFAULT_REDACTION_RULES: tuple[RedactionRule, ...] = (
     RedactionRule(
         name="pem_private_key",
-        pattern=re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-        ),
+        pattern=_PEM_PRIVATE_KEY_PATTERN,
         replacement="[REDACTED:PRIVATE_KEY]",
     ),
     RedactionRule(
@@ -119,7 +181,10 @@ class Redactor:
             if secret:
                 result = result.replace(secret, replacement)
         for rule in self._rules:
-            result = rule.pattern.sub(rule.replacement, result)
+            if rule.name == "pem_private_key" and rule.pattern == _PEM_PRIVATE_KEY_PATTERN:
+                result = _redact_pem_blocks(result, rule.replacement)
+            else:
+                result = rule.pattern.sub(rule.replacement, result)
         return result
 
     def redact_value(self, value: Any) -> Any:
@@ -147,19 +212,58 @@ class Redactor:
 
 
 class RedactingLogFilter(logging.Filter):
-    """Standard-library ``logging.Filter`` that redacts formatted messages and string args."""
+    """Standard-library ``logging.Filter`` that redacts formatted messages, args, and exceptions."""
 
     def __init__(self, redactor: Redactor | None = None) -> None:
         super().__init__()
         self._redactor = redactor or Redactor()
 
+    def _sanitize_arg(self, arg: Any) -> Any:
+        if isinstance(arg, Mapping):
+            return self._redactor.redact_mapping(arg)
+        if isinstance(arg, list):
+            return [self._sanitize_arg(item) for item in arg]
+        if isinstance(arg, tuple):
+            return tuple(self._sanitize_arg(item) for item in arg)
+        if isinstance(arg, str):
+            return self._redactor.redact_text(arg)
+        return arg
+
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str):
-            record.msg = self._redactor.redact_text(record.msg)
-        if isinstance(record.args, tuple):
-            record.args = tuple(
-                self._redactor.redact_text(a) if isinstance(a, str) else a for a in record.args
-            )
-        elif isinstance(record.args, Mapping):
-            record.args = self._redactor.redact_mapping(record.args)
+        sanitized_args: Any = record.args
+        if isinstance(record.args, Mapping):
+            sanitized_args = self._redactor.redact_mapping(record.args)
+        elif isinstance(record.args, tuple):
+            sanitized_args = tuple(self._sanitize_arg(a) for a in record.args)
+
+        if not record.args and isinstance(record.msg, (Mapping, list, tuple)):
+            formatted = str(self._redactor.redact_value(record.msg))
+        else:
+            record.args = sanitized_args
+            try:
+                formatted = record.getMessage()
+            except Exception:
+                msg_str = self._redactor.redact_text(str(record.msg))
+                args_str = self._redactor.redact_text(repr(sanitized_args))
+                formatted = f"{msg_str} (args={args_str})"
+
+        record.msg = self._redactor.redact_text(formatted)
+        record.args = None
+
+        if record.exc_info:
+            if not record.exc_text and isinstance(record.exc_info, tuple):
+                exc_type, exc_val, exc_tb = record.exc_info
+                if exc_type is not None:
+                    record.exc_text = "".join(
+                        traceback.format_exception(exc_type, exc_val, exc_tb)
+                    ).rstrip("\n")
+            if record.exc_text:
+                record.exc_text = self._redactor.redact_text(record.exc_text)
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = self._redactor.redact_text(record.exc_text)
+
+        if record.stack_info:
+            record.stack_info = self._redactor.redact_text(record.stack_info)
+
         return True

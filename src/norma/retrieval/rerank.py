@@ -91,21 +91,38 @@ class GuardedReranker:
             return RerankOutcome(results=(), degraded=False, warning=None)
 
         # Deduplicate while preserving base order and enforcing max_pool_size.
-        pool: list[RerankCandidate] = []
+        # Freeze as a tuple and snapshot metadata so a misbehaving reranker cannot
+        # mutate the pool in place and corrupt fallback or preserve_pool invariants.
+        deduped: list[RerankCandidate] = []
         seen_ids: set[str] = set()
         for cand in candidates:
             if cand.doc_id in seen_ids:
                 continue
             seen_ids.add(cand.doc_id)
-            pool.append(cand)
-            if len(pool) >= self._max_pool_size:
+            deduped.append(
+                RerankCandidate(
+                    doc_id=cand.doc_id,
+                    text=cand.text,
+                    base_score=cand.base_score,
+                    metadata=dict(cand.metadata),
+                )
+            )
+            if len(deduped) >= self._max_pool_size:
                 break
 
+        pool: tuple[RerankCandidate, ...] = tuple(deduped)
+        saved_metadata = {cand.doc_id: dict(cand.metadata) for cand in pool}
         base_ranks = {cand.doc_id: idx for idx, cand in enumerate(pool, start=1)}
         by_id = {cand.doc_id: cand for cand in pool}
 
         if self._reranker is None:
-            return self._fallback(pool, base_ranks, limit=limit, warning="reranker_unconfigured")
+            return self._fallback(
+                pool,
+                base_ranks,
+                saved_metadata,
+                limit=limit,
+                warning="reranker_unconfigured",
+            )
 
         try:
             raw_scores = list(self._reranker.score(query, pool))
@@ -129,6 +146,7 @@ class GuardedReranker:
             return self._fallback(
                 pool,
                 base_ranks,
+                saved_metadata,
                 limit=limit,
                 warning=f"reranker_degraded:{type(exc).__name__}",
             )
@@ -151,7 +169,7 @@ class GuardedReranker:
                 score=scored_map.get(doc_id, by_id[doc_id].base_score),
                 base_rank=base_ranks[doc_id],
                 rerank_rank=pos,
-                metadata=dict(by_id[doc_id].metadata),
+                metadata=dict(saved_metadata[doc_id]),
             )
             for pos, doc_id in enumerate(ranked_ids, start=1)
         )
@@ -161,6 +179,7 @@ class GuardedReranker:
     def _fallback(
         pool: Sequence[RerankCandidate],
         base_ranks: dict[str, int],
+        saved_metadata: dict[str, dict[str, Any]],
         *,
         limit: int | None,
         warning: str,
@@ -172,7 +191,7 @@ class GuardedReranker:
                 score=cand.base_score,
                 base_rank=base_ranks[cand.doc_id],
                 rerank_rank=pos,
-                metadata=dict(cand.metadata),
+                metadata=dict(saved_metadata[cand.doc_id]),
             )
             for pos, cand in enumerate(sliced, start=1)
         )

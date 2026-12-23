@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections.abc import Mapping, Sequence
 
 from norma.core.errors import MigrationError, SchemaChecksumMismatchError
@@ -27,16 +28,17 @@ class MigrationRunner:
         self._ensure_table()
 
     def _ensure_table(self) -> None:
-        self._backend.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS {_MIGRATIONS_TABLE} (
-                version INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                checksum TEXT NOT NULL,
-                applied_at TEXT NOT NULL
+        with self._backend.transaction() as conn:
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {_MIGRATIONS_TABLE} (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    checksum TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
 
     def applied(self) -> dict[int, dict[str, object]]:
         """Return applied migration metadata keyed by version."""
@@ -45,15 +47,19 @@ class MigrationRunner:
         )
         return {int(row["version"]): row for row in rows}
 
-    def pending(self, migrations: Sequence[MigrationSpec]) -> list[MigrationSpec]:
-        """Validate already-applied checksums and return unapplied migrations in order."""
+    @staticmethod
+    def _order_and_validate(migrations: Sequence[MigrationSpec]) -> list[MigrationSpec]:
         ordered = sorted(migrations, key=lambda m: m.version)
         seen: set[int] = set()
         for spec in ordered:
             if spec.version in seen:
                 raise MigrationError(f"duplicate migration version: {spec.version}")
             seen.add(spec.version)
+        return ordered
 
+    def pending(self, migrations: Sequence[MigrationSpec]) -> list[MigrationSpec]:
+        """Validate already-applied checksums and return unapplied migrations in order."""
+        ordered = self._order_and_validate(migrations)
         applied_map = self.applied()
         result: list[MigrationSpec] = []
         for spec in ordered:
@@ -70,10 +76,29 @@ class MigrationRunner:
 
     def apply(self, migrations: Sequence[MigrationSpec]) -> list[MigrationSpec]:
         """Apply all pending migrations atomically and return those newly applied."""
-        to_apply = self.pending(migrations)
+        ordered = self._order_and_validate(migrations)
+        if not ordered:
+            return []
         applied_now: list[MigrationSpec] = []
-        for spec in to_apply:
-            with self._backend.transaction() as conn:
+        with self._backend.transaction() as conn:
+            rows = conn.execute(
+                f"SELECT version, checksum FROM {_MIGRATIONS_TABLE} ORDER BY version"
+            ).fetchall()
+            applied_checksums = {int(row["version"]): str(row["checksum"]) for row in rows}
+
+            to_apply: list[MigrationSpec] = []
+            for spec in ordered:
+                existing_checksum = applied_checksums.get(spec.version)
+                if existing_checksum is not None:
+                    if existing_checksum != spec.checksum:
+                        raise SchemaChecksumMismatchError(
+                            f"migration v{spec.version} ('{spec.name}') checksum mismatch: "
+                            f"applied={existing_checksum}, current={spec.checksum}"
+                        )
+                    continue
+                to_apply.append(spec)
+
+            for spec in to_apply:
                 for stmt in _split_sql_statements(spec.sql):
                     conn.execute(stmt)
                 conn.execute(
@@ -83,24 +108,122 @@ class MigrationRunner:
                     """,
                     (spec.version, spec.name, spec.checksum, utc_now_iso()),
                 )
-            applied_now.append(spec)
+                applied_now.append(spec)
         return applied_now
 
 
-def _split_sql_statements(sql: str) -> list[str]:
-    """Split a migration script into complete SQL statements using sqlite3.complete_statement."""
-    import sqlite3
+def _has_executable_sql(chunk: str) -> bool:
+    """Return True if ``chunk`` contains at least one non-whitespace, non-comment token."""
+    i = 0
+    n = len(chunk)
+    while i < n:
+        ch = chunk[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "-" and i + 1 < n and chunk[i + 1] == "-":
+            newline = chunk.find("\n", i + 2)
+            if newline == -1:
+                return False
+            i = newline + 1
+        elif ch == "/" and i + 1 < n and chunk[i + 1] == "*":
+            end = chunk.find("*/", i + 2)
+            if end == -1:
+                return False
+            i = end + 2
+        else:
+            return True
+    return False
 
+
+def _split_sql_statements(sql: str) -> list[str]:
+    """Split a migration script into complete SQL statements.
+
+    Handles single-line multi-statement SQL, semicolons inside string/identifier quotes
+    and comments, and ``BEGIN ... END;`` trigger bodies via ``sqlite3.complete_statement``.
+    """
     statements: list[str] = []
-    buffer: list[str] = []
-    for line in sql.splitlines():
-        buffer.append(line)
-        candidate = "\n".join(buffer).strip()
-        if candidate and sqlite3.complete_statement(candidate):
-            statements.append(candidate)
-            buffer.clear()
-    remainder = "\n".join(buffer).strip()
-    if remainder:
+    buf: list[str] = []
+    i = 0
+    n = len(sql)
+    in_quote: str | None = None
+    in_bracket = False
+    in_line_comment = False
+    in_block_comment = False
+
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            buf.append(ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+
+        if in_block_comment:
+            buf.append(ch)
+            if ch == "*" and nxt == "/":
+                buf.append(nxt)
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if in_quote is not None:
+            buf.append(ch)
+            if ch == in_quote:
+                if nxt == in_quote:
+                    buf.append(nxt)
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+
+        if in_bracket:
+            buf.append(ch)
+            if ch == "]":
+                in_bracket = False
+            i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            buf.append("--")
+            in_line_comment = True
+            i += 2
+            continue
+
+        if ch == "/" and nxt == "*":
+            buf.append("/*")
+            in_block_comment = True
+            i += 2
+            continue
+
+        if ch in ("'", '"', "`"):
+            buf.append(ch)
+            in_quote = ch
+            i += 1
+            continue
+
+        if ch == "[":
+            buf.append(ch)
+            in_bracket = True
+            i += 1
+            continue
+
+        buf.append(ch)
+        if ch == ";":
+            candidate = "".join(buf).strip()
+            if candidate and sqlite3.complete_statement(candidate):
+                if _has_executable_sql(candidate):
+                    statements.append(candidate)
+                buf.clear()
+        i += 1
+
+    remainder = "".join(buf).strip()
+    if remainder and _has_executable_sql(remainder):
         statements.append(remainder)
     return statements
 
@@ -115,15 +238,24 @@ def ensure_additive_columns(
     Returns the list of column names that were actually added (empty on no-op).
     """
     safe_table = _validate_identifier(table)
-    existing = {str(row["name"]) for row in backend.query(f"PRAGMA table_info({safe_table})")}
+    validated: list[tuple[str, str]] = []
+    for col_name, col_type in column_defs.items():
+        safe_col = _validate_identifier(col_name)
+        if ";" in col_type or "--" in col_type:
+            raise MigrationError(f"unsafe column definition for '{safe_col}'")
+        validated.append((safe_col, col_type))
+
     added: list[str] = []
     with backend.transaction() as conn:
-        for col_name, col_type in column_defs.items():
-            safe_col = _validate_identifier(col_name)
-            if safe_col in existing:
+        existing = {
+            str(row["name"]).casefold()
+            for row in conn.execute(f"PRAGMA table_info({safe_table})").fetchall()
+        }
+        for safe_col, col_type in validated:
+            folded = safe_col.casefold()
+            if folded in existing:
                 continue
-            if ";" in col_type or "--" in col_type:
-                raise MigrationError(f"unsafe column definition for '{safe_col}'")
             conn.execute(f"ALTER TABLE {safe_table} ADD COLUMN {safe_col} {col_type}")
+            existing.add(folded)
             added.append(safe_col)
     return added

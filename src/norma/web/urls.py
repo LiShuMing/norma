@@ -46,6 +46,8 @@ def canonicalize_url(
         raise ValueError(f"invalid URL: {url!r}")
 
     host = parts.hostname.lower().rstrip(".")
+    if not host:
+        raise ValueError(f"invalid URL: {url!r}")
     if strip_www and host.startswith("www.") and len(host) > 4:
         host = host[4:]
     if ":" in host:
@@ -53,8 +55,9 @@ def canonicalize_url(
     port = parts.port
     default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
     netloc = host if (port is None or default_port) else f"{host}:{port}"
-    if parts.username:
-        userinfo = f"{parts.username}:{parts.password}" if parts.password else parts.username
+    if parts.username or parts.password is not None:
+        user = parts.username or ""
+        userinfo = f"{user}:{parts.password}" if parts.password is not None else user
         netloc = f"{userinfo}@{netloc}"
 
     path = parts.path or "/"

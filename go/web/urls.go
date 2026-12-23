@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -60,25 +61,37 @@ func CanonicalizeURL(rawURL string, opts CanonicalizeOptions) (string, error) {
 		return "", fmt.Errorf("invalid URL: %q", rawURL)
 	}
 
-	host := strings.TrimSuffix(strings.ToLower(hostname), ".")
+	host := strings.TrimRight(strings.ToLower(hostname), ".")
+	if host == "" {
+		return "", fmt.Errorf("invalid URL: %q", rawURL)
+	}
 	if opts.StripWWW && strings.HasPrefix(host, "www.") && len(host) > 4 {
 		host = host[4:]
 	}
 	port := parsed.Port()
-	defaultPort := (scheme == "http" && port == "80") || (scheme == "https" && port == "443")
+	var portStr string
+	var defaultPort bool
+	if port != "" {
+		portNum, portErr := strconv.ParseUint(port, 10, 16)
+		if portErr != nil {
+			return "", fmt.Errorf("invalid port %q in URL %q: %w", port, rawURL, portErr)
+		}
+		defaultPort = (scheme == "http" && portNum == 80) || (scheme == "https" && portNum == 443)
+		portStr = strconv.FormatUint(portNum, 10)
+	}
 	var hostPort string
 	switch {
-	case port == "" || defaultPort:
+	case portStr == "" || defaultPort:
 		if strings.Contains(host, ":") {
 			hostPort = "[" + host + "]"
 		} else {
 			hostPort = host
 		}
 	default:
-		hostPort = net.JoinHostPort(host, port)
+		hostPort = net.JoinHostPort(host, portStr)
 	}
 
-	path := parsed.Path
+	path := parsed.EscapedPath()
 	if path == "" {
 		path = "/"
 	}
@@ -128,15 +141,26 @@ func CanonicalizeURL(rawURL string, opts CanonicalizeOptions) (string, error) {
 		queryBuilder.WriteString(url.QueryEscape(pair.val))
 	}
 
-	out := url.URL{
-		Scheme:   scheme,
-		User:     parsed.User,
-		Host:     hostPort,
-		Path:     path,
-		RawQuery: queryBuilder.String(),
+	var out strings.Builder
+	out.WriteString(scheme)
+	out.WriteString("://")
+	if parsed.User != nil {
+		if userinfo := parsed.User.String(); userinfo != "" {
+			out.WriteString(userinfo)
+			out.WriteByte('@')
+		}
+	}
+	out.WriteString(hostPort)
+	out.WriteString(path)
+	if queryBuilder.Len() > 0 {
+		out.WriteByte('?')
+		out.WriteString(queryBuilder.String())
 	}
 	if !opts.StripFragments {
-		out.Fragment = parsed.Fragment
+		if frag := parsed.EscapedFragment(); frag != "" {
+			out.WriteByte('#')
+			out.WriteString(frag)
+		}
 	}
 	return out.String(), nil
 }

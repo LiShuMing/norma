@@ -64,9 +64,10 @@ export function fuseChannels(
   const contribMap = new Map<string, Record<string, number>>();
 
   for (const [channelName, rawIds] of Object.entries(channels)) {
-    const weight = weights[channelName] ?? 1.0;
-    if (!Number.isFinite(weight) || weight < 0) {
-      throw new NormaError(`invalid weight for channel '${channelName}': ${weight}`);
+    const rawWeight = Object.hasOwn(weights, channelName) ? weights[channelName] : undefined;
+    const weight = rawWeight ?? 1.0;
+    if (typeof weight !== "number" || !Number.isFinite(weight) || weight < 0) {
+      throw new NormaError(`invalid weight for channel '${channelName}': ${String(weight)}`);
     }
     if (weight === 0) {
       continue;
@@ -86,13 +87,23 @@ export function fuseChannels(
         ranks = {};
         ranksMap.set(docId, ranks);
       }
-      ranks[channelName] = rank;
+      Object.defineProperty(ranks, channelName, {
+        value: rank,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
       let contribs = contribMap.get(docId);
       if (contribs === undefined) {
         contribs = {};
         contribMap.set(docId, contribs);
       }
-      contribs[channelName] = contribution;
+      Object.defineProperty(contribs, channelName, {
+        value: contribution,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
   }
 

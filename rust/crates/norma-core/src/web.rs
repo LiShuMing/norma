@@ -92,13 +92,15 @@ pub fn canonicalize_url(raw_url: &str, opts: &CanonicalizeOptions) -> Result<Str
         host
     };
     let default_port =
-        (scheme == "http" && port == Some("80")) || (scheme == "https" && port == Some("443"));
+        (scheme == "http" && port == Some(80)) || (scheme == "https" && port == Some(443));
     let mut netloc = match port {
-        Some(p) if !default_port && !p.is_empty() => format!("{host_formatted}:{p}"),
+        Some(p) if !default_port => format!("{host_formatted}:{p}"),
         _ => host_formatted,
     };
     if let Some(u) = userinfo {
-        netloc = format!("{u}@{netloc}");
+        if !u.is_empty() {
+            netloc = format!("{u}@{netloc}");
+        }
     }
 
     let mut path = raw_path;
@@ -166,7 +168,20 @@ pub fn canonicalize_url(raw_url: &str, opts: &CanonicalizeOptions) -> Result<Str
     Ok(out)
 }
 
-fn split_host_port(hostport: &str) -> Result<(&str, Option<&str>)> {
+fn parse_optional_port(port: &str) -> Result<Option<u16>> {
+    if port.is_empty() {
+        return Ok(None);
+    }
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(NormaError::InvalidInput(format!("invalid port: {port:?}")));
+    }
+    let parsed = port
+        .parse::<u16>()
+        .map_err(|_| NormaError::InvalidInput(format!("port out of range 0-65535: {port:?}")))?;
+    Ok(Some(parsed))
+}
+
+fn split_host_port(hostport: &str) -> Result<(&str, Option<u16>)> {
     if let Some(rest) = hostport.strip_prefix('[') {
         let Some(end) = rest.find(']') else {
             return Err(NormaError::InvalidInput(
@@ -175,14 +190,30 @@ fn split_host_port(hostport: &str) -> Result<(&str, Option<&str>)> {
         };
         let host = &rest[..end];
         let after = &rest[end + 1..];
-        let port = after.strip_prefix(':');
+        if after.is_empty() {
+            return Ok((host, None));
+        }
+        let Some(port_str) = after.strip_prefix(':') else {
+            return Err(NormaError::InvalidInput(format!(
+                "invalid trailing authority after IPv6 literal: {after:?}"
+            )));
+        };
+        let port = parse_optional_port(port_str)?;
         return Ok((host, port));
     }
-    if let Some((host, port)) = hostport.rsplit_once(':') {
-        if !port.chars().all(|c| c.is_ascii_digit()) {
-            return Err(NormaError::InvalidInput(format!("invalid port: {port:?}")));
+    if hostport.contains('[') || hostport.contains(']') {
+        return Err(NormaError::InvalidInput(format!(
+            "invalid brackets in host: {hostport:?}"
+        )));
+    }
+    if let Some((host, port_str)) = hostport.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(NormaError::InvalidInput(format!(
+                "unbracketed IPv6 host literal: {hostport:?}"
+            )));
         }
-        return Ok((host, Some(port)));
+        let port = parse_optional_port(port_str)?;
+        return Ok((host, port));
     }
     Ok((hostport, None))
 }

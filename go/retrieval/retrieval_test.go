@@ -46,17 +46,75 @@ func TestFuseChannels(t *testing.T) {
 		t.Fatalf("score mismatch: got %.12f want %.12f", hits[0].Score, wantScoreA)
 	}
 
-	// Tie-breaking determinism: equal scores sort by DocID ascending.
+	// Tie-breaking determinism with UnlimitedLimit: equal scores sort by DocID ascending.
 	tied, err := FuseChannels(
 		map[string][]string{"c1": {"z"}, "c2": {"a"}},
 		nil,
 		60,
-		0,
+		UnlimitedLimit,
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(tied) != 2 || tied[0].DocID != "a" || tied[1].DocID != "z" {
 		t.Fatalf("expected deterministic tie break [a, z], got %+v", tied)
+	}
+
+	// Cross-language parity (Bug 37): limit == 0 returns an empty slice.
+	empty, err := FuseChannels(
+		map[string][]string{"c1": {"z"}, "c2": {"a"}},
+		nil,
+		60,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("unexpected error for limit=0: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("expected empty slice for limit=0, got %+v", empty)
+	}
+}
+
+func TestFuseChannelsWithOptions(t *testing.T) {
+	channels := map[string][]string{
+		"fts": {"doc-b", "doc-a"},
+		"vec": {"doc-a", "doc-c"},
+	}
+
+	// Nil Limit returns all fused hits; zero RRFK defaults to DefaultRRFK (60).
+	allHits, err := FuseChannelsWithOptions(channels, FuseChannelsOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(allHits) != 3 || allHits[0].DocID != "doc-a" {
+		t.Fatalf("unexpected unlimited hits: %+v", allHits)
+	}
+
+	// Explicit zero or negative limit returns empty slice.
+	for _, lim := range []int{0, -5} {
+		l := lim
+		got, err := FuseChannelsWithOptions(channels, FuseChannelsOptions{
+			RRFK:  60,
+			Limit: &l,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error for limit=%d: %v", lim, err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("expected empty slice for limit=%d, got %+v", lim, got)
+		}
+	}
+
+	// Invalid RRFK and invalid weights fail closed.
+	if _, err := FuseChannels(channels, nil, 0, 5); err == nil {
+		t.Fatal("expected error for rrfK=0")
+	}
+	if _, err := FuseChannels(channels, nil, -1, 5); err == nil {
+		t.Fatal("expected error for rrfK=-1")
+	}
+	for _, badW := range []float64{-0.5, math.NaN(), math.Inf(1)} {
+		if _, err := FuseChannels(channels, map[string]float64{"fts": badW}, 60, 5); err == nil {
+			t.Fatalf("expected error for invalid weight %v", badW)
+		}
 	}
 }

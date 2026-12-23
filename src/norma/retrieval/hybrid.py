@@ -2,12 +2,40 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from norma.core.protocols import FullTextBackend, VectorBackend
 from norma.core.types import FullTextHit, HybridHit, VectorHit
+
+
+def _validate_rrf_k(rrf_k: int) -> int:
+    if isinstance(rrf_k, bool) or not isinstance(rrf_k, int) or rrf_k < 1:
+        raise ValueError("rrf_k must be a positive integer")
+    return rrf_k
+
+
+def _validate_weight(label: str, raw: object) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"invalid weight for {label}: {raw!r}")
+    weight = float(raw)
+    if not math.isfinite(weight) or weight < 0.0:
+        raise ValueError(f"invalid weight for {label}: {weight!r}")
+    return weight
+
+
+def _fts_accepts_filter_ids(fts: FullTextBackend) -> bool:
+    try:
+        sig = inspect.signature(fts.search)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "filter_ids":
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,8 +61,7 @@ def fuse_channels(
     default to ``1.0`` and must be finite and non-negative. Ties break deterministically
     by ``doc_id`` ascending.
     """
-    if isinstance(rrf_k, bool) or not isinstance(rrf_k, int) or rrf_k < 1:
-        raise ValueError("rrf_k must be a positive integer")
+    _validate_rrf_k(rrf_k)
     if limit is not None and limit <= 0:
         return []
 
@@ -44,9 +71,8 @@ def fuse_channels(
     contrib_map: dict[str, dict[str, float]] = {}
 
     for channel_name, raw_ids in channels.items():
-        weight = float(resolved_weights.get(channel_name, 1.0))
-        if not math.isfinite(weight) or weight < 0.0:
-            raise ValueError(f"invalid weight for channel '{channel_name}': {weight!r}")
+        raw_weight: object = resolved_weights.get(channel_name, 1.0)
+        weight = _validate_weight(f"channel '{channel_name}'", raw_weight)
         if weight == 0.0:
             continue
         for rank, doc_id in enumerate(dict.fromkeys(raw_ids), start=1):
@@ -77,6 +103,17 @@ class HybridConfig:
     vector_weight: float = 1.0
     candidate_multiplier: int = 3
 
+    def __post_init__(self) -> None:
+        _validate_rrf_k(self.rrf_k)
+        _validate_weight("fts_weight", self.fts_weight)
+        _validate_weight("vector_weight", self.vector_weight)
+        if (
+            isinstance(self.candidate_multiplier, bool)
+            or not isinstance(self.candidate_multiplier, int)
+            or self.candidate_multiplier < 1
+        ):
+            raise ValueError("candidate_multiplier must be a positive integer")
+
 
 def reciprocal_rank_fusion(
     fts_hits: Sequence[FullTextHit],
@@ -90,24 +127,32 @@ def reciprocal_rank_fusion(
     """Fuse lexical and semantic rankings via Reciprocal Rank Fusion.
 
     When vector hits carry ``parent_id``, the parent document ID is used as the fusion
-    key so chunk-level semantic hits deduplicate cleanly against document-level FTS hits.
+    key so chunk-level semantic hits deduplicate cleanly against document-level FTS hits
+    without inflating ranks for subsequent documents.
     """
+    _validate_rrf_k(rrf_k)
+    w_fts = _validate_weight("fts_weight", fts_weight)
+    w_vec = _validate_weight("vector_weight", vector_weight)
     if limit <= 0:
         return []
     scores: dict[str, float] = {}
     fts_ranks: dict[str, tuple[int, FullTextHit]] = {}
     vec_ranks: dict[str, tuple[int, VectorHit]] = {}
 
-    for rank, hit in enumerate(fts_hits, start=1):
+    fts_rank = 0
+    for hit in fts_hits:
         if hit.doc_id not in fts_ranks:
-            fts_ranks[hit.doc_id] = (rank, hit)
-            scores[hit.doc_id] = scores.get(hit.doc_id, 0.0) + fts_weight / (rrf_k + rank)
+            fts_rank += 1
+            fts_ranks[hit.doc_id] = (fts_rank, hit)
+            scores[hit.doc_id] = scores.get(hit.doc_id, 0.0) + w_fts / (rrf_k + fts_rank)
 
-    for rank, vhit in enumerate(vector_hits, start=1):
+    vec_rank = 0
+    for vhit in vector_hits:
         key = vhit.parent_id or vhit.record_id
         if key not in vec_ranks:
-            vec_ranks[key] = (rank, vhit)
-            scores[key] = scores.get(key, 0.0) + vector_weight / (rrf_k + rank)
+            vec_rank += 1
+            vec_ranks[key] = (vec_rank, vhit)
+            scores[key] = scores.get(key, 0.0) + w_vec / (rrf_k + vec_rank)
 
     fused: list[HybridHit] = []
     for doc_id, total_score in scores.items():
@@ -166,20 +211,41 @@ class HybridRetriever:
         """Run lexical and/or vector search and fuse candidate lists with RRF."""
         if limit <= 0:
             return []
+        if filter_ids is not None and not filter_ids:
+            return []
         pool_limit = max(limit, limit * self._config.candidate_multiplier)
 
         fts_hits: list[FullTextHit] = []
         if self._fts is not None and query_text.strip():
-            raw_fts = self._fts.search(
-                query_text,
-                namespace=namespace,
-                collection=collection,
-                limit=pool_limit,
-            )
             if filter_ids is not None:
-                fts_hits = [h for h in raw_fts if h.doc_id in filter_ids]
+                if _fts_accepts_filter_ids(self._fts):
+                    fts_search: Any = self._fts.search
+                    fts_hits = fts_search(
+                        query_text,
+                        namespace=namespace,
+                        collection=collection,
+                        limit=pool_limit,
+                        filter_ids=filter_ids,
+                    )
+                else:
+                    # Backend does not support SQL filter pushdown; expand candidate fetch
+                    # to avoid starving allowed IDs behind higher-ranked excluded documents.
+                    total_docs = self._fts.document_count(namespace=namespace)
+                    expanded_limit = max(pool_limit, total_docs)
+                    raw_fts = self._fts.search(
+                        query_text,
+                        namespace=namespace,
+                        collection=collection,
+                        limit=expanded_limit,
+                    )
+                    fts_hits = [h for h in raw_fts if h.doc_id in filter_ids][:pool_limit]
             else:
-                fts_hits = raw_fts
+                fts_hits = self._fts.search(
+                    query_text,
+                    namespace=namespace,
+                    collection=collection,
+                    limit=pool_limit,
+                )
 
         vec_hits: list[VectorHit] = []
         if self._vector is not None and query_vector is not None:

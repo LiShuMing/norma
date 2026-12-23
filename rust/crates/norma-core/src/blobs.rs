@@ -1,12 +1,16 @@
 //! Zero-dependency SHA-256 hashing, content-addressed blob storage, and
 //! integrity-verified offline transfer envelopes (`contracts/envelope-v1.schema.json`).
 
+use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::contracts::is_valid_rfc3339;
 use crate::error::{NormaError, Result};
 use crate::jobs::atomic_write_text;
 use crate::json::JsonValue;
@@ -235,18 +239,56 @@ pub fn sha256_file(path: impl AsRef<Path>) -> Result<String> {
     Ok(hasher.finalize_hex())
 }
 
+fn is_canonical_sha256(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn validate_sha256(digest: &str) -> Result<String> {
     let cleaned = digest.trim().to_ascii_lowercase();
-    if cleaned.len() != 64
-        || !cleaned
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if !is_canonical_sha256(&cleaned) {
         return Err(NormaError::InvalidInput(format!(
             "invalid sha256 digest: {digest:?}"
         )));
     }
     Ok(cleaned)
+}
+
+fn fsync_dir(dir: &Path) {
+    if let Ok(file) = File::open(dir) {
+        let _ = file.sync_all();
+    }
+}
+
+fn create_unique_staging(parent: &Path) -> Result<(PathBuf, File)> {
+    const MAX_ATTEMPTS: usize = 64;
+    let pid = std::process::id();
+    for attempt in 0..MAX_ATTEMPTS {
+        let seq = BLOB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(pid);
+        hasher.write_u64(seq);
+        hasher.write_u128(nanos);
+        hasher.write_usize(attempt);
+        let entropy = hasher.finish();
+        let staging = parent.join(format!(".blob-{pid}-{seq}-{entropy:016x}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+        {
+            Ok(file) => return Ok((staging, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(NormaError::Io(err)),
+        }
+    }
+    Err(NormaError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique staging file after 64 attempts",
+    )))
 }
 
 /// Metadata describing an immutable content-addressed object.
@@ -296,12 +338,20 @@ impl ContentAddressedBlobStore {
         Ok(self.objects_dir.join(&sha[..2]).join(&sha))
     }
 
-    /// Return true if an object with `digest` is currently stored.
+    /// Return true if a regular object file with `digest` is currently stored.
     pub fn exists(&self, digest: &str) -> Result<bool> {
-        Ok(self.path_for(digest)?.is_file())
+        let path = self.path_for(digest)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => Ok(meta.file_type().is_file()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(NormaError::Io(err)),
+        }
     }
 
-    /// Store `data` immutably by SHA-256. No write occurs if already present.
+    /// Store `data` immutably by SHA-256.
+    ///
+    /// Verifies existing regular objects on the fast path, atomically heals corrupted
+    /// regular files, and fails closed on non-regular obstructions.
     pub fn put(&self, data: &[u8], media_type: &str) -> Result<BlobMeta> {
         let media = if media_type.is_empty() {
             "application/octet-stream"
@@ -310,24 +360,35 @@ impl ContentAddressedBlobStore {
         };
         let digest = sha256_bytes(data);
         let dest = self.path_for(&digest)?;
-        if dest.is_file() {
-            return Ok(BlobMeta {
-                sha256: digest,
-                size_bytes: data.len(),
-                media_type: media.to_string(),
-                path: dest,
-                created: false,
-            });
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(NormaError::BlobCorruption(format!(
+                        "blob destination '{digest}' is obstructed by a non-regular entry"
+                    )));
+                }
+                match sha256_file(&dest) {
+                    Ok(actual) if actual == digest => {
+                        return Ok(BlobMeta {
+                            sha256: digest,
+                            size_bytes: data.len(),
+                            media_type: media.to_string(),
+                            path: dest,
+                            created: false,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(NormaError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(NormaError::Io(err)),
         }
 
         let parent = dest.parent().unwrap_or(&self.objects_dir);
         fs::create_dir_all(parent)?;
-        let seq = BLOB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staging = parent.join(format!(".blob-{}-{seq}", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging)?;
+        let (staging, mut file) = create_unique_staging(parent)?;
         let write_res = (|| -> std::io::Result<()> {
             file.write_all(data)?;
             file.flush()?;
@@ -342,15 +403,57 @@ impl ContentAddressedBlobStore {
             return Err(NormaError::Io(err));
         }
 
+        let mut staging_moved = false;
         let created = match fs::hard_link(&staging, &dest) {
-            Ok(()) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Ok(()) => {
+                if self.fsync {
+                    fsync_dir(parent);
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let dest_meta = match fs::symlink_metadata(&dest) {
+                    Ok(meta) => meta,
+                    Err(meta_err) => {
+                        let _ = fs::remove_file(&staging);
+                        return Err(NormaError::Io(meta_err));
+                    }
+                };
+                if !dest_meta.file_type().is_file() {
+                    let _ = fs::remove_file(&staging);
+                    return Err(NormaError::BlobCorruption(format!(
+                        "blob destination '{digest}' is obstructed by a non-regular entry"
+                    )));
+                }
+                let actual = match sha256_file(&dest) {
+                    Ok(h) => h,
+                    Err(hash_err) => {
+                        let _ = fs::remove_file(&staging);
+                        return Err(hash_err);
+                    }
+                };
+                if actual == digest {
+                    false
+                } else {
+                    if let Err(rename_err) = fs::rename(&staging, &dest) {
+                        let _ = fs::remove_file(&staging);
+                        return Err(NormaError::Io(rename_err));
+                    }
+                    staging_moved = true;
+                    if self.fsync {
+                        fsync_dir(parent);
+                    }
+                    true
+                }
+            }
             Err(err) => {
                 let _ = fs::remove_file(&staging);
                 return Err(NormaError::Io(err));
             }
         };
-        let _ = fs::remove_file(&staging);
+        if !staging_moved {
+            let _ = fs::remove_file(&staging);
+        }
 
         Ok(BlobMeta {
             sha256: digest,
@@ -365,6 +468,12 @@ impl ContentAddressedBlobStore {
     pub fn get(&self, digest: &str, verify: bool) -> Result<Vec<u8>> {
         let sha = validate_sha256(digest)?;
         let target = self.path_for(&sha)?;
+        let meta = fs::symlink_metadata(&target)?;
+        if !meta.file_type().is_file() {
+            return Err(NormaError::BlobCorruption(format!(
+                "blob '{sha}' is not a regular file"
+            )));
+        }
         let data = fs::read(&target)?;
         if verify {
             let actual = sha256_bytes(&data);
@@ -384,10 +493,11 @@ impl ContentAddressedBlobStore {
             return Ok(digests);
         }
         for shard in fs::read_dir(&self.objects_dir)? {
-            let shard_path = shard?.path();
-            if !shard_path.is_dir() {
+            let shard_entry = shard?;
+            if !shard_entry.file_type()?.is_dir() {
                 continue;
             }
+            let shard_path = shard_entry.path();
             let Some(shard_name) = shard_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -395,12 +505,17 @@ impl ContentAddressedBlobStore {
                 continue;
             }
             for entry in fs::read_dir(&shard_path)? {
-                let path = entry?.path();
-                if path.is_file() {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if validate_sha256(name).is_ok() {
-                            digests.push(name.to_string());
-                        }
+                let entry = entry?;
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if is_canonical_sha256(name) && name.starts_with(shard_name) {
+                        digests.push(name.to_string());
                     }
                 }
             }
@@ -452,7 +567,10 @@ impl Envelope {
         created_at: impl Into<String>,
     ) -> Result<Self> {
         let producer_str = producer.into();
-        let digest = sha256_text(&payload.to_json_string());
+        let canonical = payload
+            .try_to_json_string()
+            .map_err(|err| NormaError::Envelope(format!("invalid envelope payload: {err}")))?;
+        let digest = sha256_text(&canonical);
         let env = Self {
             schema_version: ENVELOPE_SCHEMA_VERSION,
             kind: kind.into(),
@@ -488,12 +606,24 @@ impl Envelope {
                 "envelope producer must be non-empty".to_string(),
             ));
         }
-        if self.created_at.trim().is_empty() {
+        if !is_valid_rfc3339(&self.created_at) {
             return Err(NormaError::Envelope(
-                "envelope created_at must be non-empty".to_string(),
+                "envelope created_at must be a valid RFC 3339 date-time".to_string(),
             ));
         }
-        let actual = sha256_text(&self.payload.to_json_string());
+        JsonValue::Object(self.provenance.clone())
+            .try_to_json_string()
+            .map_err(|err| NormaError::Envelope(format!("invalid envelope provenance: {err}")))?;
+        if !is_canonical_sha256(&self.payload_sha256) {
+            return Err(NormaError::Envelope(
+                "envelope payload_sha256 must be a lowercase 64-hex SHA-256 digest".to_string(),
+            ));
+        }
+        let canonical = self
+            .payload
+            .try_to_json_string()
+            .map_err(|err| NormaError::Envelope(format!("invalid envelope payload: {err}")))?;
+        let actual = sha256_text(&canonical);
         if self.payload_sha256 != actual {
             return Err(NormaError::Envelope(format!(
                 "envelope payload_sha256 mismatch: declared={}, actual={actual}",
@@ -577,10 +707,7 @@ impl Envelope {
     /// Convert to a contract-compliant [`JsonValue`].
     pub fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
-        map.insert(
-            "schema_version".into(),
-            JsonValue::Number(self.schema_version as f64, true),
-        );
+        map.insert("schema_version".into(), JsonValue::Int(self.schema_version));
         map.insert("kind".into(), JsonValue::String(self.kind.clone()));
         map.insert("producer".into(), JsonValue::String(self.producer.clone()));
         map.insert(
@@ -602,7 +729,11 @@ impl Envelope {
     /// Atomically persist this envelope as UTF-8 JSON.
     pub fn dump(&self, path: impl AsRef<Path>, fsync: bool) -> Result<PathBuf> {
         self.validate()?;
-        let encoded = format!("{}\n", self.to_json().to_json_string());
+        let body = self
+            .to_json()
+            .try_to_json_string()
+            .map_err(|err| NormaError::Envelope(format!("failed to serialize envelope: {err}")))?;
+        let encoded = format!("{body}\n");
         atomic_write_text(path, &encoded, fsync)
     }
 

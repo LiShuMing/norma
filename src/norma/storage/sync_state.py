@@ -3,11 +3,47 @@
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Callable
+from typing import Any, Literal
 
+from norma.core.errors import SyncConflictError
 from norma.core.types import SyncWatermark
 from norma.storage.sqlite import SQLiteBackend
 
 _SYNC_STATE_TABLE = "__norma_sync_state"
+_INT_CURSOR_RE = re.compile(r"^-?[0-9]+$")
+
+
+def compare_cursors(
+    a: str,
+    b: str,
+    *,
+    order: Literal["auto", "lexicographic", "int"] = "auto",
+    cursor_key: Callable[[str], Any] | None = None,
+) -> int:
+    """Compare two string cursors and return ``-1``, ``0``, or ``1``.
+
+    In ``"auto"`` mode, base-10 signed integer strings are compared numerically when both
+    operands represent integers, falling back to lexicographic ordering otherwise.
+    """
+    if cursor_key is not None:
+        ka = cursor_key(a)
+        kb = cursor_key(b)
+        return -1 if ka < kb else (1 if ka > kb else 0)
+    if order == "int":
+        if not _INT_CURSOR_RE.match(a) or not _INT_CURSOR_RE.match(b):
+            raise ValueError(f"non-integer cursor in 'int' order mode: {a!r}, {b!r}")
+        ia, ib = int(a), int(b)
+        return -1 if ia < ib else (1 if ia > ib else 0)
+    if order == "lexicographic":
+        return -1 if a < b else (1 if a > b else 0)
+    if order != "auto":
+        raise ValueError(f"unsupported cursor order mode: {order!r}")
+    if _INT_CURSOR_RE.match(a) and _INT_CURSOR_RE.match(b):
+        ia, ib = int(a), int(b)
+        return -1 if ia < ib else (1 if ia > ib else 0)
+    return -1 if a < b else (1 if a > b else 0)
 
 
 class SQLiteSyncStateStore:
@@ -68,23 +104,41 @@ class SQLiteSyncStateStore:
         )
 
     def set_watermark(self, watermark: SyncWatermark) -> bool:
-        """Persist watermark only when logical state actually changed."""
-        metadata_json = json.dumps(watermark.metadata, sort_keys=True, ensure_ascii=False)
-        existing = self.get_watermark(
-            watermark.stream_id,
-            namespace=watermark.namespace,
-            tenant_id=watermark.tenant_id,
-        )
-        if (
-            existing is not None
-            and existing.cursor == watermark.cursor
-            and existing.content_hash == watermark.content_hash
-            and existing.rows_synced == watermark.rows_synced
-            and json.dumps(existing.metadata, sort_keys=True, ensure_ascii=False) == metadata_json
-        ):
-            return False
+        """Persist watermark atomically only when logical state actually changed.
 
+        Rejects monotonic cursor regressions with :class:`SyncConflictError`.
+        """
+        metadata_json = json.dumps(watermark.metadata, sort_keys=True, ensure_ascii=False)
         with self._backend.transaction() as conn:
+            row = conn.execute(
+                f"""
+                SELECT tenant_id, namespace, stream_id, source_machine_id,
+                       cursor, content_hash, rows_synced, metadata_json, updated_at
+                FROM {_SYNC_STATE_TABLE}
+                WHERE tenant_id = ? AND namespace = ? AND stream_id = ?
+                """,
+                (watermark.tenant_id, watermark.namespace, watermark.stream_id),
+            ).fetchone()
+            if row is not None:
+                existing_cursor = str(row["cursor"])
+                existing_meta_json = json.dumps(
+                    json.loads(str(row["metadata_json"])),
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                if (
+                    existing_cursor == watermark.cursor
+                    and row["content_hash"] == watermark.content_hash
+                    and int(row["rows_synced"]) == watermark.rows_synced
+                    and str(row["source_machine_id"]) == watermark.source_machine_id
+                    and existing_meta_json == metadata_json
+                ):
+                    return False
+                if compare_cursors(watermark.cursor, existing_cursor) < 0:
+                    raise SyncConflictError(
+                        f"watermark cursor regressed for stream '{watermark.stream_id}': "
+                        f"{watermark.cursor!r} < {existing_cursor!r}"
+                    )
             conn.execute(
                 f"""
                 INSERT OR REPLACE INTO {_SYNC_STATE_TABLE}(
@@ -104,7 +158,7 @@ class SQLiteSyncStateStore:
                     watermark.updated_at,
                 ),
             )
-        self.write_count += 1
+            self.write_count += 1
         return True
 
     def list_watermarks(

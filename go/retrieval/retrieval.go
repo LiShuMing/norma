@@ -42,6 +42,12 @@ func NormalizeUnitVector(values []float64, maxDimension int) ([]float64, error) 
 	return out, nil
 }
 
+// DefaultRRFK is the default Reciprocal Rank Fusion smoothing constant.
+const DefaultRRFK = 60
+
+// UnlimitedLimit disables result truncation when passed as the limit to FuseChannels.
+const UnlimitedLimit = -1
+
 // FusedChannelHit represents a document fused across N ranked retrieval channels.
 type FusedChannelHit struct {
 	DocID                string
@@ -50,11 +56,22 @@ type FusedChannelHit struct {
 	ChannelContributions map[string]float64
 }
 
+// FuseChannelsOptions configures weighted Reciprocal Rank Fusion with an explicit optional limit.
+// When Limit is nil, all fused hits are returned; when *Limit <= 0, an empty slice is returned.
+type FuseChannelsOptions struct {
+	Weights map[string]float64
+	RRFK    int
+	Limit   *int
+}
+
 // FuseChannels combines N ranked document ID lists via weighted Reciprocal Rank Fusion.
 //
 // Each doc ID votes at most once per channel (first occurrence wins). Channel weights
 // default to 1.0 and must be finite and non-negative. Ties break deterministically by
 // DocID ascending.
+//
+// Passing limit == 0 returns an empty slice (matching Python, Rust, and TypeScript).
+// Pass UnlimitedLimit (< 0) or use FuseChannelsWithOptions with Limit == nil for all hits.
 func FuseChannels(
 	channels map[string][]string,
 	weights map[string]float64,
@@ -64,10 +81,36 @@ func FuseChannels(
 	if rrfK < 1 {
 		return nil, errors.New("rrfK must be a positive integer")
 	}
-	if limit < 0 {
-		return nil, errors.New("limit must be >= 0 (0 means unlimited)")
+	var limitPtr *int
+	if limit >= 0 {
+		limitPtr = &limit
+	}
+	return FuseChannelsWithOptions(channels, FuseChannelsOptions{
+		Weights: weights,
+		RRFK:    rrfK,
+		Limit:   limitPtr,
+	})
+}
+
+// FuseChannelsWithOptions combines N ranked document ID lists via weighted Reciprocal Rank Fusion.
+// If opts.RRFK is 0, DefaultRRFK (60) is used; negative RRFK returns an error.
+// If opts.Limit is nil, all hits are returned; if *opts.Limit <= 0, an empty slice is returned.
+func FuseChannelsWithOptions(
+	channels map[string][]string,
+	opts FuseChannelsOptions,
+) ([]FusedChannelHit, error) {
+	rrfK := opts.RRFK
+	if rrfK == 0 {
+		rrfK = DefaultRRFK
+	}
+	if rrfK < 1 {
+		return nil, errors.New("rrfK must be a positive integer")
+	}
+	if opts.Limit != nil && *opts.Limit <= 0 {
+		return []FusedChannelHit{}, nil
 	}
 
+	weights := opts.Weights
 	scores := make(map[string]float64)
 	ranksMap := make(map[string]map[string]int)
 	contribMap := make(map[string]map[string]float64)
@@ -126,8 +169,8 @@ func FuseChannels(
 		}
 		return cmp.Compare(a.DocID, b.DocID)
 	})
-	if limit > 0 && len(fused) > limit {
-		fused = fused[:limit]
+	if opts.Limit != nil && len(fused) > *opts.Limit {
+		fused = fused[:*opts.Limit]
 	}
 	return fused, nil
 }

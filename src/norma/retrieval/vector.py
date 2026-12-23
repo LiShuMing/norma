@@ -38,11 +38,71 @@ from norma.storage.sqlite import SQLiteBackend
 _GENERATIONS_TABLE = "__norma_vector_generations"
 _VECTORS_TABLE = "__norma_vectors"
 SNAPSHOT_FORMAT = "norma-vector-f32-v1"
+_VALID_METRICS = frozenset({"cosine", "dot", "l2"})
+_SQLITE_IN_CLAUSE_LIMIT = 400
+
+
+def _validate_vector_values(
+    values: Sequence[float],
+    expected_dimension: int,
+    *,
+    metric: str,
+    context: str = "vector",
+) -> tuple[float, ...]:
+    """Validate dimension and finiteness for all metrics; L2-normalize for cosine."""
+    if len(values) != expected_dimension:
+        raise VectorDimensionError(
+            f"expected {context} dimension {expected_dimension}, got {len(values)}"
+        )
+    if metric == "cosine":
+        return normalize_unit_vector(values)
+    floats: list[float] = []
+    for item in values:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise VectorValidationError(f"{context} elements must be finite real numbers")
+        val = float(item)
+        if not math.isfinite(val):
+            raise VectorValidationError(f"{context} elements must be finite")
+        floats.append(val)
+    return tuple(floats)
+
+
+def _validate_min_score(min_score: float) -> float:
+    if isinstance(min_score, bool) or not isinstance(min_score, (int, float)):
+        raise VectorValidationError("min_score must be a real number")
+    val = float(min_score)
+    if math.isnan(val):
+        raise VectorValidationError("min_score must not be NaN")
+    return val
+
+
+def _validate_metric(metric: str) -> VectorMetric:
+    if metric == "cosine":
+        return "cosine"
+    if metric == "dot":
+        return "dot"
+    if metric == "l2":
+        return "l2"
+    raise VectorValidationError(f"unsupported vector metric: {metric!r}")
+
+
+def _resolve_record_namespace(record_namespace: str, generation_namespace: str) -> str:
+    if record_namespace == generation_namespace:
+        return generation_namespace
+    if record_namespace == "default":
+        return generation_namespace
+    raise VectorValidationError(
+        f"record namespace '{record_namespace}' does not match "
+        f"generation namespace '{generation_namespace}'"
+    )
 
 
 def pack_f32(values: Sequence[float]) -> bytes:
     """Pack a sequence of floats into a compact little-endian float32 BLOB."""
-    return struct.pack(f"<{len(values)}f", *values)
+    try:
+        return struct.pack(f"<{len(values)}f", *values)
+    except OverflowError as exc:
+        raise VectorValidationError("vector elements exceed float32 range") from exc
 
 
 def unpack_f32(blob: bytes, dimension: int) -> tuple[float, ...]:
@@ -86,6 +146,12 @@ def _try_load_sqlite_vec(conn: sqlite3.Connection) -> bool:
         return True
     except Exception:
         return False
+
+
+def _load_sqlite_vec_hook(conn: sqlite3.Connection) -> None:
+    """Connection hook that loads ``sqlite-vec`` into every writer, reader, and rebuilt handle."""
+    if not _try_load_sqlite_vec(conn):
+        raise RuntimeError("sqlite-vec extension could not be loaded")
 
 
 def _score_rows_numpy(
@@ -136,10 +202,14 @@ class SQLiteVectorBackend:
         self._source_machine_id = source_machine_id
         self._has_sqlite_vec = False
         if prefer_sqlite_vec and sqlite_vec_available():
-            with self._backend.transaction() as conn:
-                self._has_sqlite_vec = _try_load_sqlite_vec(conn)
+            try:
+                self._backend.register_connection_hook(_load_sqlite_vec_hook)
+                self._has_sqlite_vec = True
+            except Exception:
+                self._has_sqlite_vec = False
         self._use_numpy = prefer_numpy and numpy_available()
-        self._ensure_tables()
+        if not self._backend.read_only:
+            self._ensure_tables()
 
     @property
     def acceleration_tier(self) -> str:
@@ -174,6 +244,13 @@ class SQLiteVectorBackend:
                 f"""
                 CREATE INDEX IF NOT EXISTS idx_norma_vgen_ns_status
                 ON {_GENERATIONS_TABLE}(namespace, status)
+                """
+            )
+            conn.execute(
+                f"""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_norma_vgen_one_active
+                ON {_GENERATIONS_TABLE}(tenant_id, namespace)
+                WHERE status = 'active'
                 """
             )
             conn.execute(
@@ -246,8 +323,14 @@ class SQLiteVectorBackend:
     ) -> VectorGeneration:
         if not model_id.strip():
             raise VectorValidationError("model_id must be non-empty")
-        if dimension < 1 or dimension > 16384:
+        if (
+            isinstance(dimension, bool)
+            or not isinstance(dimension, int)
+            or dimension < 1
+            or dimension > 16384
+        ):
             raise VectorDimensionError(f"invalid dimension: {dimension}")
+        validated_metric = _validate_metric(metric)
         gid = generation_id or f"gen-{uuid.uuid4().hex[:12]}"
         created_at = utc_now_iso()
         try:
@@ -265,23 +348,28 @@ class SQLiteVectorBackend:
                         namespace,
                         model_id,
                         dimension,
-                        metric,
+                        validated_metric,
                         chunker_version,
                         created_at,
                         self._source_machine_id,
                     ),
                 )
+                row = conn.execute(
+                    f"SELECT * FROM {_GENERATIONS_TABLE} WHERE generation_id = ?",
+                    (gid,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"unknown generation '{gid}'")
+                return self._row_to_generation(dict(row))
         except sqlite3.IntegrityError as exc:
             raise VectorValidationError(f"generation '{gid}' already exists") from exc
-        gen = self._get_generation(gid)
-        assert gen is not None
-        return gen
 
     def active_generation(self, *, namespace: str = "default") -> VectorGeneration | None:
         rows = self._backend.query(
             f"""
             SELECT * FROM {_GENERATIONS_TABLE}
             WHERE namespace = ? AND status = 'active'
+            ORDER BY activated_at DESC, generation_id DESC
             LIMIT 1
             """,
             (namespace,),
@@ -290,20 +378,25 @@ class SQLiteVectorBackend:
 
     def activate_generation(self, generation_id: str) -> VectorGeneration:
         """Atomically retire any previous active generation in the same namespace and activate."""
-        target = self._get_generation(generation_id)
-        if target is None:
-            raise KeyError(f"unknown generation '{generation_id}'")
         now = utc_now_iso()
         with self._backend.transaction() as conn:
+            target_row = conn.execute(
+                f"SELECT * FROM {_GENERATIONS_TABLE} WHERE generation_id = ?",
+                (generation_id,),
+            ).fetchone()
+            if target_row is None:
+                raise KeyError(f"unknown generation '{generation_id}'")
+            target_tenant = str(target_row["tenant_id"])
+            target_ns = str(target_row["namespace"])
             conn.execute(
                 f"""
                 UPDATE {_GENERATIONS_TABLE}
                 SET status = 'retired'
-                WHERE namespace = ? AND status = 'active' AND generation_id != ?
+                WHERE tenant_id = ? AND namespace = ? AND status = 'active' AND generation_id != ?
                 """,
-                (target.namespace, generation_id),
+                (target_tenant, target_ns, generation_id),
             )
-            conn.execute(
+            cur = conn.execute(
                 f"""
                 UPDATE {_GENERATIONS_TABLE}
                 SET status = 'active', activated_at = ?
@@ -311,37 +404,59 @@ class SQLiteVectorBackend:
                 """,
                 (now, generation_id),
             )
-        updated = self._get_generation(generation_id)
-        assert updated is not None
-        return updated
+            if cur.rowcount != 1:
+                raise KeyError(f"unknown generation '{generation_id}'")
+            updated_row = conn.execute(
+                f"SELECT * FROM {_GENERATIONS_TABLE} WHERE generation_id = ?",
+                (generation_id,),
+            ).fetchone()
+            if updated_row is None:
+                raise KeyError(f"unknown generation '{generation_id}'")
+            return self._row_to_generation(dict(updated_row))
 
     def retire_generation(self, generation_id: str) -> VectorGeneration:
-        target = self._get_generation(generation_id)
-        if target is None:
-            raise KeyError(f"unknown generation '{generation_id}'")
         with self._backend.transaction() as conn:
-            conn.execute(
+            target_row = conn.execute(
+                f"SELECT * FROM {_GENERATIONS_TABLE} WHERE generation_id = ?",
+                (generation_id,),
+            ).fetchone()
+            if target_row is None:
+                raise KeyError(f"unknown generation '{generation_id}'")
+            cur = conn.execute(
                 f"UPDATE {_GENERATIONS_TABLE} SET status = 'retired' WHERE generation_id = ?",
                 (generation_id,),
             )
-        updated = self._get_generation(generation_id)
-        assert updated is not None
-        return updated
+            if cur.rowcount != 1:
+                raise KeyError(f"unknown generation '{generation_id}'")
+            updated_row = conn.execute(
+                f"SELECT * FROM {_GENERATIONS_TABLE} WHERE generation_id = ?",
+                (generation_id,),
+            ).fetchone()
+            if updated_row is None:
+                raise KeyError(f"unknown generation '{generation_id}'")
+            return self._row_to_generation(dict(updated_row))
 
     def delete_generation(self, generation_id: str) -> bool:
         """Garbage-collect a retired or failed generation and all its vectors."""
-        target = self._get_generation(generation_id)
-        if target is None:
-            return False
-        if target.status == "active":
-            raise VectorValidationError(
-                f"cannot delete active generation '{generation_id}'; retire it first"
-            )
         with self._backend.transaction() as conn:
-            conn.execute(
-                f"DELETE FROM {_GENERATIONS_TABLE} WHERE generation_id = ?",
+            row = conn.execute(
+                f"SELECT status FROM {_GENERATIONS_TABLE} WHERE generation_id = ?",
+                (generation_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if str(row["status"]) == "active":
+                raise VectorValidationError(
+                    f"cannot delete active generation '{generation_id}'; retire it first"
+                )
+            cur = conn.execute(
+                f"DELETE FROM {_GENERATIONS_TABLE} WHERE generation_id = ? AND status != 'active'",
                 (generation_id,),
             )
+            if cur.rowcount != 1:
+                raise VectorValidationError(
+                    f"cannot delete active generation '{generation_id}'; retire it first"
+                )
             if self._has_sqlite_vec:
                 conn.execute(f"DROP TABLE IF EXISTS {vec0_table_name(generation_id)}")
         return True
@@ -374,20 +489,18 @@ class SQLiteVectorBackend:
             return 0
         payloads: list[tuple[object, ...]] = []
         for rec in records:
-            if len(rec.values) != gen.dimension:
-                raise VectorDimensionError(
-                    f"expected dimension {gen.dimension}, got {len(rec.values)}"
-                )
-            vals = (
-                normalize_unit_vector(rec.values)
-                if gen.metric == "cosine"
-                else tuple(float(v) for v in rec.values)
+            vals = _validate_vector_values(
+                rec.values,
+                gen.dimension,
+                metric=gen.metric,
+                context="vector",
             )
+            rec_ns = _resolve_record_namespace(rec.namespace, gen.namespace)
             payloads.append(
                 (
                     generation_id,
                     rec.record_id,
-                    rec.namespace,
+                    rec_ns,
                     rec.parent_id,
                     rec.version,
                     json.dumps(rec.metadata, sort_keys=True, ensure_ascii=False),
@@ -395,6 +508,12 @@ class SQLiteVectorBackend:
                 )
             )
         with self._backend.transaction() as conn:
+            exists = conn.execute(
+                f"SELECT 1 FROM {_GENERATIONS_TABLE} WHERE generation_id = ?",
+                (generation_id,),
+            ).fetchone()
+            if exists is None:
+                raise KeyError(f"unknown generation '{generation_id}'")
             conn.executemany(
                 f"""
                 INSERT OR REPLACE INTO {_VECTORS_TABLE}(
@@ -404,8 +523,20 @@ class SQLiteVectorBackend:
                 """,
                 payloads,
             )
-            if self._has_sqlite_vec:
+            count_row = conn.execute(
+                f"SELECT COUNT(*) AS n FROM {_VECTORS_TABLE} WHERE generation_id = ?",
+                (generation_id,),
+            ).fetchone()
+            total = int(count_row["n"]) if count_row else 0
+            if self._has_sqlite_vec and gen.metric in ("cosine", "l2"):
                 vtable = vec0_table_name(generation_id)
+                vtable_existed = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (vtable,),
+                    ).fetchone()
+                    is not None
+                )
                 distance_metric = "cosine" if gen.metric == "cosine" else "L2"
                 conn.execute(
                     f"""
@@ -415,24 +546,67 @@ class SQLiteVectorBackend:
                     )
                     """
                 )
-                for row_tuple in payloads:
-                    rec_id = row_tuple[1]
-                    blob = row_tuple[6]
-                    conn.execute(f"DELETE FROM {vtable} WHERE record_id = ?", (rec_id,))
-                    conn.execute(
-                        f"INSERT INTO {vtable}(record_id, embedding) VALUES (?, ?)",
-                        (rec_id, blob),
-                    )
-            count_row = conn.execute(
-                f"SELECT COUNT(*) AS n FROM {_VECTORS_TABLE} WHERE generation_id = ?",
-                (generation_id,),
-            ).fetchone()
-            total = int(count_row["n"]) if count_row else 0
+                if not vtable_existed and total > len(payloads):
+                    # Backfill pre-existing vectors (e.g. after atomic_rebuild without vec0 copy).
+                    all_rows = conn.execute(
+                        f"""
+                        SELECT record_id, values_blob
+                        FROM {_VECTORS_TABLE}
+                        WHERE generation_id = ?
+                        """,
+                        (generation_id,),
+                    ).fetchall()
+                    for existing_row in all_rows:
+                        conn.execute(
+                            f"INSERT INTO {vtable}(record_id, embedding) VALUES (?, ?)",
+                            (existing_row["record_id"], existing_row["values_blob"]),
+                        )
+                else:
+                    for row_tuple in payloads:
+                        rec_id = row_tuple[1]
+                        blob = row_tuple[6]
+                        conn.execute(f"DELETE FROM {vtable} WHERE record_id = ?", (rec_id,))
+                        conn.execute(
+                            f"INSERT INTO {vtable}(record_id, embedding) VALUES (?, ?)",
+                            (rec_id, blob),
+                        )
             conn.execute(
                 f"UPDATE {_GENERATIONS_TABLE} SET vector_count = ? WHERE generation_id = ?",
                 (total, generation_id),
             )
         return len(records)
+
+    def _query_rows_with_deadline(
+        self,
+        sql: str,
+        params: Sequence[Any],
+        *,
+        deadline: float | None,
+    ) -> list[dict[str, Any]]:
+        if deadline is not None and time.monotonic() > deadline:
+            raise QueryBudgetExceededError("vector search exceeded deadline before scan")
+        with self._backend.read_connection() as conn:
+            if deadline is not None:
+
+                def _check_deadline() -> int:
+                    return 1 if time.monotonic() > deadline else 0
+
+                conn.set_progress_handler(_check_deadline, 1000)
+            try:
+                rows = conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError as exc:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise QueryBudgetExceededError(
+                        "vector search exceeded deadline during scan"
+                    ) from exc
+                raise
+            finally:
+                if deadline is not None:
+                    with suppress(sqlite3.Error):
+                        conn.set_progress_handler(None, 0)
+        if deadline is not None and time.monotonic() > deadline:
+            raise QueryBudgetExceededError("vector search exceeded deadline after scan")
+        return [dict(row) for row in rows]
 
     def search(
         self,
@@ -446,6 +620,7 @@ class SQLiteVectorBackend:
         filter_ids: set[str] | None = None,
         deadline_seconds: float | None = None,
     ) -> list[VectorHit]:
+        min_score = _validate_min_score(min_score)
         if limit <= 0:
             return []
         gen = (
@@ -453,51 +628,79 @@ class SQLiteVectorBackend:
             if generation_id is not None
             else self.active_generation(namespace=namespace)
         )
-        if gen is None:
+        if gen is None or gen.namespace != namespace:
             return []
         if gen.model_id != model_id:
             raise VectorModelMismatchError(
                 f"generation '{gen.generation_id}' uses model '{gen.model_id}', "
                 f"but query requested '{model_id}'"
             )
-        if len(query_vector) != gen.dimension:
-            raise VectorDimensionError(
-                f"expected query dimension {gen.dimension}, got {len(query_vector)}"
-            )
-        qvec = (
-            normalize_unit_vector(query_vector)
-            if gen.metric == "cosine"
-            else tuple(float(v) for v in query_vector)
+        qvec = _validate_vector_values(
+            query_vector,
+            gen.dimension,
+            metric=gen.metric,
+            context="query",
         )
         deadline = time.monotonic() + deadline_seconds if deadline_seconds is not None else None
         if deadline is not None and time.monotonic() > deadline:
             raise QueryBudgetExceededError("vector search exceeded deadline before scan")
+        if filter_ids is not None and not filter_ids:
+            return []
 
         if self._has_sqlite_vec and filter_ids is None and gen.metric in ("cosine", "l2"):
-            vec0_hits = self._search_vec0(gen, qvec, limit=limit, min_score=min_score)
+            vec0_hits = self._search_vec0(
+                gen,
+                qvec,
+                namespace=namespace,
+                limit=limit,
+                min_score=min_score,
+                deadline=deadline,
+            )
             if vec0_hits is not None:
                 return vec0_hits
+            if deadline is not None and time.monotonic() > deadline:
+                raise QueryBudgetExceededError("vector search exceeded deadline before fallback")
 
         if filter_ids is not None:
-            if not filter_ids:
-                return []
-            placeholders = ",".join("?" for _ in filter_ids)
-            rows = self._backend.query(
-                f"""
-                SELECT record_id, namespace, parent_id, version, metadata_json, values_blob
-                FROM {_VECTORS_TABLE}
-                WHERE generation_id = ? AND record_id IN ({placeholders})
-                """,
-                [gen.generation_id, *sorted(filter_ids)],
-            )
+            sorted_ids = sorted(filter_ids)
+            if len(sorted_ids) <= _SQLITE_IN_CLAUSE_LIMIT:
+                placeholders = ",".join("?" for _ in sorted_ids)
+                rows = self._query_rows_with_deadline(
+                    f"""
+                    SELECT record_id, namespace, parent_id, version, metadata_json, values_blob
+                    FROM {_VECTORS_TABLE}
+                    WHERE generation_id = ?
+                      AND namespace = ?
+                      AND (record_id IN ({placeholders}) OR parent_id IN ({placeholders}))
+                    """,
+                    [gen.generation_id, namespace, *sorted_ids, *sorted_ids],
+                    deadline=deadline,
+                )
+            else:
+                ids_json = json.dumps(sorted_ids, ensure_ascii=False)
+                rows = self._query_rows_with_deadline(
+                    f"""
+                    SELECT record_id, namespace, parent_id, version, metadata_json, values_blob
+                    FROM {_VECTORS_TABLE}
+                    WHERE generation_id = ?
+                      AND namespace = ?
+                      AND (
+                          record_id IN (SELECT value FROM json_each(?))
+                          OR parent_id IN (SELECT value FROM json_each(?))
+                      )
+                    """,
+                    [gen.generation_id, namespace, ids_json, ids_json],
+                    deadline=deadline,
+                )
         else:
-            rows = self._backend.query(
+            rows = self._query_rows_with_deadline(
                 f"""
                 SELECT record_id, namespace, parent_id, version, metadata_json, values_blob
                 FROM {_VECTORS_TABLE}
-                WHERE generation_id = ?
+                WHERE generation_id = ? AND namespace = ?
                 """,
-                (gen.generation_id,),
+                (gen.generation_id, namespace),
+                deadline=deadline,
             )
 
         hits: list[VectorHit] = []
@@ -644,38 +847,62 @@ class SQLiteVectorBackend:
         gen: VectorGeneration,
         qvec: tuple[float, ...],
         *,
+        namespace: str,
         limit: int,
         min_score: float,
+        deadline: float | None = None,
     ) -> list[VectorHit] | None:
-        """Query the optional ``sqlite-vec`` ``vec0`` virtual table when present."""
+        """Query the optional ``sqlite-vec`` ``vec0`` virtual table on a WAL reader."""
+        if deadline is not None and time.monotonic() > deadline:
+            raise QueryBudgetExceededError("vector search exceeded deadline before vec0 scan")
         vtable = vec0_table_name(gen.generation_id)
         try:
-            with self._backend.transaction() as conn:
-                exists = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                    (vtable,),
-                ).fetchone()
-                if exists is None:
-                    return None
-                rows = conn.execute(
-                    f"""
-                    SELECT
-                        v.record_id,
-                        v.distance,
-                        m.namespace,
-                        m.parent_id,
-                        m.version,
-                        m.metadata_json
-                    FROM {vtable} AS v
-                    JOIN {_VECTORS_TABLE} AS m
-                      ON m.generation_id = ? AND m.record_id = v.record_id
-                    WHERE v.embedding MATCH ? AND k = ?
-                    ORDER BY v.distance ASC, v.record_id ASC
-                    """,
-                    (gen.generation_id, pack_f32(qvec), limit),
-                ).fetchall()
-        except sqlite3.Error:
+            with self._backend.read_connection() as conn:
+                if deadline is not None:
+
+                    def _check_deadline() -> int:
+                        return 1 if time.monotonic() > deadline else 0
+
+                    conn.set_progress_handler(_check_deadline, 1000)
+                try:
+                    exists = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (vtable,),
+                    ).fetchone()
+                    if exists is None:
+                        return None
+                    rows = conn.execute(
+                        f"""
+                        SELECT
+                            v.record_id,
+                            v.distance,
+                            m.namespace,
+                            m.parent_id,
+                            m.version,
+                            m.metadata_json
+                        FROM {vtable} AS v
+                        JOIN {_VECTORS_TABLE} AS m
+                          ON m.generation_id = ?
+                         AND m.record_id = v.record_id
+                         AND m.namespace = ?
+                        WHERE v.embedding MATCH ? AND k = ?
+                        ORDER BY v.distance ASC
+                        """,
+                        (gen.generation_id, namespace, pack_f32(qvec), limit),
+                    ).fetchall()
+                finally:
+                    if deadline is not None:
+                        with suppress(sqlite3.Error):
+                            conn.set_progress_handler(None, 0)
+        except sqlite3.Error as exc:
+            if deadline is not None and time.monotonic() > deadline:
+                raise QueryBudgetExceededError(
+                    "vector search exceeded deadline during vec0 scan"
+                ) from exc
             return None
+
+        if deadline is not None and time.monotonic() > deadline:
+            raise QueryBudgetExceededError("vector search exceeded deadline after vec0 scan")
 
         hits: list[VectorHit] = []
         for row in rows:

@@ -8,6 +8,92 @@ use crate::json::JsonValue;
 /// Upper dimension limit enforced by `vector-generation-v1`.
 pub const MAX_VECTOR_DIMENSION: i64 = 16384;
 
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    let mut acc: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + u32::from(b - b'0');
+    }
+    Some(acc)
+}
+
+/// Validate strict RFC 3339 `date-time` string (`YYYY-MM-DD[Tt]HH:MM:SS(.frac)?([Zz]|[+-]HH:MM)`).
+pub(crate) fn is_valid_rfc3339(value: &str) -> bool {
+    let b = value.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse_ascii_digits(&b[0..4]),
+        parse_ascii_digits(&b[5..7]),
+        parse_ascii_digits(&b[8..10]),
+        parse_ascii_digits(&b[11..13]),
+        parse_ascii_digits(&b[14..16]),
+        parse_ascii_digits(&b[17..19]),
+    ) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    if day < 1 || day > max_day {
+        return false;
+    }
+    let mut idx = 19;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return false;
+        }
+    }
+    if idx >= b.len() {
+        return false;
+    }
+    match b[idx] {
+        b'Z' | b'z' => idx + 1 == b.len(),
+        b'+' | b'-' => {
+            if idx + 6 != b.len() || b[idx + 3] != b':' {
+                return false;
+            }
+            let (Some(oh), Some(om)) = (
+                parse_ascii_digits(&b[idx + 1..idx + 3]),
+                parse_ascii_digits(&b[idx + 4..idx + 6]),
+            ) else {
+                return false;
+            };
+            oh <= 23 && om <= 59
+        }
+        _ => false,
+    }
+}
+
 fn reject_unknown_fields(obj: &BTreeMap<String, JsonValue>, allowed: &[&str]) -> Result<()> {
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
@@ -34,6 +120,20 @@ fn opt_str_default(obj: &BTreeMap<String, JsonValue>, key: &str, default: &str) 
             .map(ToString::to_string)
             .ok_or_else(|| NormaError::ContractValidation(format!("field '{key}' must be string"))),
     }
+}
+
+fn opt_non_empty_str_default(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    default: &str,
+) -> Result<String> {
+    let val = opt_str_default(obj, key, default)?;
+    if val.trim().is_empty() {
+        return Err(NormaError::ContractValidation(format!(
+            "field '{key}' must be non-empty"
+        )));
+    }
+    Ok(val)
 }
 
 fn opt_nullable_str(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<Option<String>> {
@@ -134,13 +234,26 @@ impl VectorGeneration {
             ));
         }
         if self.generation_id.trim().is_empty()
+            || self.tenant_id.trim().is_empty()
             || self.namespace.trim().is_empty()
             || self.model_id.trim().is_empty()
-            || self.created_at.trim().is_empty()
+            || self.source_machine_id.trim().is_empty()
         {
             return Err(NormaError::ContractValidation(
                 "required string fields must be non-empty".to_string(),
             ));
+        }
+        if !is_valid_rfc3339(&self.created_at) {
+            return Err(NormaError::ContractValidation(
+                "created_at must be a valid RFC 3339 date-time".to_string(),
+            ));
+        }
+        if let Some(ts) = &self.activated_at {
+            if !is_valid_rfc3339(ts) {
+                return Err(NormaError::ContractValidation(
+                    "activated_at must be a valid RFC 3339 date-time".to_string(),
+                ));
+            }
         }
         if !(1..=MAX_VECTOR_DIMENSION).contains(&self.dimension) {
             return Err(NormaError::ContractValidation(format!(
@@ -196,7 +309,7 @@ impl VectorGeneration {
         let record = Self {
             schema_version: req_i64(obj, "schema_version")?,
             generation_id: req_str(obj, "generation_id")?,
-            tenant_id: opt_str_default(obj, "tenant_id", "default")?,
+            tenant_id: opt_non_empty_str_default(obj, "tenant_id", "default")?,
             namespace: req_str(obj, "namespace")?,
             model_id: req_str(obj, "model_id")?,
             dimension: req_i64(obj, "dimension")?,
@@ -206,7 +319,7 @@ impl VectorGeneration {
             vector_count: opt_i64_default(obj, "vector_count", 0)?,
             created_at: req_str(obj, "created_at")?,
             activated_at: opt_nullable_str(obj, "activated_at")?,
-            source_machine_id: opt_str_default(obj, "source_machine_id", "local")?,
+            source_machine_id: opt_non_empty_str_default(obj, "source_machine_id", "local")?,
         };
         record.validate()?;
         Ok(record)
@@ -215,10 +328,7 @@ impl VectorGeneration {
     /// Convert into a contract-compliant [`JsonValue`].
     pub fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
-        map.insert(
-            "schema_version".into(),
-            JsonValue::Number(self.schema_version as f64, true),
-        );
+        map.insert("schema_version".into(), JsonValue::Int(self.schema_version));
         map.insert(
             "generation_id".into(),
             JsonValue::String(self.generation_id.clone()),
@@ -232,20 +342,14 @@ impl VectorGeneration {
             JsonValue::String(self.namespace.clone()),
         );
         map.insert("model_id".into(), JsonValue::String(self.model_id.clone()));
-        map.insert(
-            "dimension".into(),
-            JsonValue::Number(self.dimension as f64, true),
-        );
+        map.insert("dimension".into(), JsonValue::Int(self.dimension));
         map.insert("metric".into(), JsonValue::String(self.metric.clone()));
         map.insert(
             "chunker_version".into(),
             JsonValue::String(self.chunker_version.clone()),
         );
         map.insert("status".into(), JsonValue::String(self.status.clone()));
-        map.insert(
-            "vector_count".into(),
-            JsonValue::Number(self.vector_count as f64, true),
-        );
+        map.insert("vector_count".into(), JsonValue::Int(self.vector_count));
         map.insert(
             "created_at".into(),
             JsonValue::String(self.created_at.clone()),
@@ -307,13 +411,20 @@ impl RecallRecord {
             ));
         }
         if self.record_id.trim().is_empty()
+            || self.tenant_id.trim().is_empty()
             || self.namespace.trim().is_empty()
+            || self.kind.trim().is_empty()
             || self.content.trim().is_empty()
-            || self.created_at.trim().is_empty()
-            || self.updated_at.trim().is_empty()
+            || self.origin.trim().is_empty()
+            || self.source_machine_id.trim().is_empty()
         {
             return Err(NormaError::ContractValidation(
                 "required string fields must be non-empty".to_string(),
+            ));
+        }
+        if !is_valid_rfc3339(&self.created_at) || !is_valid_rfc3339(&self.updated_at) {
+            return Err(NormaError::ContractValidation(
+                "created_at and updated_at must be valid RFC 3339 date-times".to_string(),
             ));
         }
         if self.evidence_refs.iter().any(String::is_empty) {
@@ -369,16 +480,16 @@ impl RecallRecord {
         let record = Self {
             schema_version: req_i64(obj, "schema_version")?,
             record_id: req_str(obj, "record_id")?,
-            tenant_id: opt_str_default(obj, "tenant_id", "default")?,
+            tenant_id: opt_non_empty_str_default(obj, "tenant_id", "default")?,
             namespace: req_str(obj, "namespace")?,
-            kind: opt_str_default(obj, "kind", "fact")?,
+            kind: opt_non_empty_str_default(obj, "kind", "fact")?,
             content: req_str(obj, "content")?,
             evidence_refs,
             confidence: opt_f64_default(obj, "confidence", 1.0)?,
             metadata: opt_object(obj, "metadata")?,
             tombstone: opt_bool_default(obj, "tombstone", false)?,
-            origin: opt_str_default(obj, "origin", "local")?,
-            source_machine_id: opt_str_default(obj, "source_machine_id", "local")?,
+            origin: opt_non_empty_str_default(obj, "origin", "local")?,
+            source_machine_id: opt_non_empty_str_default(obj, "source_machine_id", "local")?,
             created_at: req_str(obj, "created_at")?,
             updated_at: req_str(obj, "updated_at")?,
         };
@@ -389,10 +500,7 @@ impl RecallRecord {
     /// Convert into a contract-compliant [`JsonValue`].
     pub fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
-        map.insert(
-            "schema_version".into(),
-            JsonValue::Number(self.schema_version as f64, true),
-        );
+        map.insert("schema_version".into(), JsonValue::Int(self.schema_version));
         map.insert(
             "record_id".into(),
             JsonValue::String(self.record_id.clone()),
@@ -485,12 +593,18 @@ impl UsageRecord {
             ));
         }
         if self.usage_id.trim().is_empty()
+            || self.tenant_id.trim().is_empty()
+            || self.namespace.trim().is_empty()
             || self.provider.trim().is_empty()
             || self.model.trim().is_empty()
-            || self.created_at.trim().is_empty()
         {
             return Err(NormaError::ContractValidation(
                 "required string fields must be non-empty".to_string(),
+            ));
+        }
+        if !is_valid_rfc3339(&self.created_at) {
+            return Err(NormaError::ContractValidation(
+                "created_at must be a valid RFC 3339 date-time".to_string(),
             ));
         }
         if !matches!(
@@ -555,8 +669,8 @@ impl UsageRecord {
         let record = Self {
             schema_version: req_i64(obj, "schema_version")?,
             usage_id: req_str(obj, "usage_id")?,
-            tenant_id: opt_str_default(obj, "tenant_id", "default")?,
-            namespace: opt_str_default(obj, "namespace", "default")?,
+            tenant_id: opt_non_empty_str_default(obj, "tenant_id", "default")?,
+            namespace: opt_non_empty_str_default(obj, "namespace", "default")?,
             provider: req_str(obj, "provider")?,
             model: req_str(obj, "model")?,
             operation: req_str(obj, "operation")?,
@@ -566,7 +680,7 @@ impl UsageRecord {
             cost_usd: opt_f64_default(obj, "cost_usd", 0.0)?,
             latency_ms: req_f64(obj, "latency_ms")?,
             cache_hit: opt_bool_default(obj, "cache_hit", false)?,
-            status: opt_str_default(obj, "status", "ok")?,
+            status: opt_non_empty_str_default(obj, "status", "ok")?,
             trace_id: opt_nullable_str(obj, "trace_id")?,
             created_at: req_str(obj, "created_at")?,
         };
@@ -577,10 +691,7 @@ impl UsageRecord {
     /// Convert into a contract-compliant [`JsonValue`].
     pub fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
-        map.insert(
-            "schema_version".into(),
-            JsonValue::Number(self.schema_version as f64, true),
-        );
+        map.insert("schema_version".into(), JsonValue::Int(self.schema_version));
         map.insert("usage_id".into(), JsonValue::String(self.usage_id.clone()));
         map.insert(
             "tenant_id".into(),
@@ -596,17 +707,11 @@ impl UsageRecord {
             "operation".into(),
             JsonValue::String(self.operation.clone()),
         );
-        map.insert(
-            "input_tokens".into(),
-            JsonValue::Number(self.input_tokens as f64, true),
-        );
-        map.insert(
-            "output_tokens".into(),
-            JsonValue::Number(self.output_tokens as f64, true),
-        );
+        map.insert("input_tokens".into(), JsonValue::Int(self.input_tokens));
+        map.insert("output_tokens".into(), JsonValue::Int(self.output_tokens));
         map.insert(
             "cached_input_tokens".into(),
-            JsonValue::Number(self.cached_input_tokens as f64, true),
+            JsonValue::Int(self.cached_input_tokens),
         );
         map.insert("cost_usd".into(), JsonValue::Number(self.cost_usd, false));
         map.insert(
@@ -663,9 +768,18 @@ impl SyncWatermark {
                 "schema_version must be 1".to_string(),
             ));
         }
-        if self.stream_id.trim().is_empty() || self.updated_at.trim().is_empty() {
+        if self.stream_id.trim().is_empty()
+            || self.tenant_id.trim().is_empty()
+            || self.namespace.trim().is_empty()
+            || self.source_machine_id.trim().is_empty()
+        {
             return Err(NormaError::ContractValidation(
-                "stream_id and updated_at must be non-empty".to_string(),
+                "required string fields must be non-empty".to_string(),
+            ));
+        }
+        if !is_valid_rfc3339(&self.updated_at) {
+            return Err(NormaError::ContractValidation(
+                "updated_at must be a valid RFC 3339 date-time".to_string(),
             ));
         }
         if self.rows_synced < 0 {
@@ -699,9 +813,9 @@ impl SyncWatermark {
         let record = Self {
             schema_version: req_i64(obj, "schema_version")?,
             stream_id: req_str(obj, "stream_id")?,
-            tenant_id: opt_str_default(obj, "tenant_id", "default")?,
-            namespace: opt_str_default(obj, "namespace", "default")?,
-            source_machine_id: opt_str_default(obj, "source_machine_id", "local")?,
+            tenant_id: opt_non_empty_str_default(obj, "tenant_id", "default")?,
+            namespace: opt_non_empty_str_default(obj, "namespace", "default")?,
+            source_machine_id: opt_non_empty_str_default(obj, "source_machine_id", "local")?,
             cursor: req_str(obj, "cursor")?,
             content_hash: opt_nullable_str(obj, "content_hash")?,
             rows_synced: opt_i64_default(obj, "rows_synced", 0)?,
@@ -715,10 +829,7 @@ impl SyncWatermark {
     /// Convert into a contract-compliant [`JsonValue`].
     pub fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
-        map.insert(
-            "schema_version".into(),
-            JsonValue::Number(self.schema_version as f64, true),
-        );
+        map.insert("schema_version".into(), JsonValue::Int(self.schema_version));
         map.insert(
             "stream_id".into(),
             JsonValue::String(self.stream_id.clone()),
@@ -743,10 +854,7 @@ impl SyncWatermark {
                 None => JsonValue::Null,
             },
         );
-        map.insert(
-            "rows_synced".into(),
-            JsonValue::Number(self.rows_synced as f64, true),
-        );
+        map.insert("rows_synced".into(), JsonValue::Int(self.rows_synced));
         map.insert("metadata".into(), JsonValue::Object(self.metadata.clone()));
         map.insert(
             "updated_at".into(),

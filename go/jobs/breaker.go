@@ -46,6 +46,7 @@ type CircuitBreaker struct {
 	openedAt            time.Time
 	hasOpenedAt         bool
 	halfOpenInFlight    int
+	epoch               uint64
 }
 
 // NewCircuitBreaker constructs a CircuitBreaker with validated parameters.
@@ -113,62 +114,98 @@ func (b *CircuitBreaker) Snapshot() BreakerSnapshot {
 
 // Call executes fn guarded by the circuit breaker.
 func (b *CircuitBreaker) Call(fn func() error) error {
-	if err := b.beforeCall(); err != nil {
+	admittedEpoch, isHalfOpen, err := b.beforeCall()
+	if err != nil {
 		return err
 	}
-	if err := fn(); err != nil {
-		b.recordFailure()
+	completed := false
+	defer func() {
+		if !completed && isHalfOpen {
+			b.releaseHalfOpenProbe(admittedEpoch)
+		}
+	}()
+	err = fn()
+	completed = true
+	if err != nil {
+		b.recordFailure(admittedEpoch)
 		return err
 	}
-	b.recordSuccess()
+	b.recordSuccess(admittedEpoch)
 	return nil
 }
 
 // Reset manually restores the circuit breaker to StateClosed.
 func (b *CircuitBreaker) Reset() {
-	b.recordSuccess()
-}
-
-func (b *CircuitBreaker) maybeTransitionToHalfOpenLocked() {
-	if b.state == StateOpen && b.hasOpenedAt && b.clock().Sub(b.openedAt) >= b.recoveryTimeout {
-		b.state = StateHalfOpen
-		b.halfOpenInFlight = 0
-	}
-}
-
-func (b *CircuitBreaker) beforeCall() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.maybeTransitionToHalfOpenLocked()
-	if b.state == StateOpen {
-		return fmt.Errorf("%w: circuit breaker %q is open", ErrCircuitOpen, b.name)
-	}
-	if b.state == StateHalfOpen {
-		if b.halfOpenInFlight >= b.halfOpenMaxCalls {
-			return fmt.Errorf("%w: circuit breaker %q half-open probe capacity exhausted", ErrCircuitOpen, b.name)
-		}
-		b.halfOpenInFlight++
-	}
-	return nil
-}
-
-func (b *CircuitBreaker) recordSuccess() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.state = StateClosed
 	b.consecutiveFailures = 0
 	b.hasOpenedAt = false
 	b.halfOpenInFlight = 0
+	b.epoch++
 }
 
-func (b *CircuitBreaker) recordFailure() {
+func (b *CircuitBreaker) maybeTransitionToHalfOpenLocked() {
+	if b.state == StateOpen && b.hasOpenedAt && b.clock().Sub(b.openedAt) >= b.recoveryTimeout {
+		b.state = StateHalfOpen
+		b.halfOpenInFlight = 0
+		b.epoch++
+	}
+}
+
+func (b *CircuitBreaker) beforeCall() (uint64, bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.maybeTransitionToHalfOpenLocked()
+	if b.state == StateOpen {
+		return 0, false, fmt.Errorf("%w: circuit breaker %q is open", ErrCircuitOpen, b.name)
+	}
+	if b.state == StateHalfOpen {
+		if b.halfOpenInFlight >= b.halfOpenMaxCalls {
+			return 0, false, fmt.Errorf("%w: circuit breaker %q half-open probe capacity exhausted", ErrCircuitOpen, b.name)
+		}
+		b.halfOpenInFlight++
+		return b.epoch, true, nil
+	}
+	return b.epoch, false, nil
+}
+
+func (b *CircuitBreaker) releaseHalfOpenProbe(admittedEpoch uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state == StateHalfOpen && b.epoch == admittedEpoch && b.halfOpenInFlight > 0 {
+		b.halfOpenInFlight--
+	}
+}
+
+func (b *CircuitBreaker) recordSuccess(admittedEpoch uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if admittedEpoch != b.epoch {
+		return
+	}
+	wasHalfOpen := b.state == StateHalfOpen
+	b.state = StateClosed
+	b.consecutiveFailures = 0
+	b.hasOpenedAt = false
+	b.halfOpenInFlight = 0
+	if wasHalfOpen {
+		b.epoch++
+	}
+}
+
+func (b *CircuitBreaker) recordFailure(admittedEpoch uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if admittedEpoch != b.epoch {
+		return
+	}
 	b.consecutiveFailures++
 	if b.state == StateHalfOpen || b.consecutiveFailures >= b.failureThreshold {
 		b.state = StateOpen
 		b.openedAt = b.clock()
 		b.hasOpenedAt = true
 		b.halfOpenInFlight = 0
+		b.epoch++
 	}
 }

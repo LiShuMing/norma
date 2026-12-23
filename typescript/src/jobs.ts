@@ -33,6 +33,75 @@ export interface CircuitBreakerOptions {
   readonly clockMs?: () => number;
 }
 
+function defaultClockMs(): number {
+  const perf = (
+    globalThis as unknown as {
+      readonly performance?: { now(): number };
+    }
+  ).performance;
+  if (perf !== undefined && typeof perf.now === "function") {
+    return perf.now();
+  }
+  return Date.now();
+}
+
+function encodeUtf8(data: string | Uint8Array): Uint8Array {
+  if (typeof data !== "string") {
+    return data;
+  }
+  const encoderCtor = (
+    globalThis as unknown as {
+      readonly TextEncoder?: new () => { encode(input: string): Uint8Array };
+    }
+  ).TextEncoder;
+  if (encoderCtor !== undefined) {
+    return new encoderCtor().encode(data);
+  }
+  throw new NormaError("TextEncoder is unavailable in this runtime");
+}
+
+function randomHex(byteLength: number): string {
+  const buf = new Uint8Array(byteLength);
+  const webCrypto = (
+    globalThis as unknown as {
+      readonly crypto?: { getRandomValues(array: Uint8Array): Uint8Array };
+    }
+  ).crypto;
+  if (webCrypto !== undefined && typeof webCrypto.getRandomValues === "function") {
+    webCrypto.getRandomValues(buf);
+  } else {
+    for (let i = 0; i < buf.length; i += 1) {
+      buf[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let out = "";
+  for (const byte of buf) {
+    out += byte.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function isErrnoCode(err: unknown, code: string): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { readonly code?: unknown }).code === code
+  );
+}
+
+function writeAllSync(fd: number, bytes: Uint8Array): void {
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    const chunk = offset === 0 ? bytes : bytes.subarray(offset);
+    const written = writeSync(fd, chunk);
+    if (written <= 0) {
+      throw new NormaError(`short write: wrote ${offset} of ${bytes.byteLength} bytes`);
+    }
+    offset += written;
+  }
+}
+
 /** Deterministic three-state circuit breaker (`closed` -> `open` -> `half_open` -> `closed`). */
 export class CircuitBreaker {
   readonly name: string;
@@ -44,6 +113,7 @@ export class CircuitBreaker {
   #consecutiveFailures = 0;
   #openedAtMs: number | null = null;
   #halfOpenInFlight = 0;
+  #epoch = 0;
 
   constructor(options: CircuitBreakerOptions = {}) {
     const failureThreshold = options.failureThreshold ?? 3;
@@ -62,7 +132,7 @@ export class CircuitBreaker {
     this.failureThreshold = failureThreshold;
     this.recoveryTimeoutMs = recoveryTimeoutMs;
     this.#halfOpenMaxCalls = halfOpenMaxCalls;
-    this.#clockMs = options.clockMs ?? (() => Date.now());
+    this.#clockMs = options.clockMs ?? defaultClockMs;
   }
 
   #maybeTransitionToHalfOpen(): void {
@@ -73,6 +143,7 @@ export class CircuitBreaker {
     ) {
       this.#state = "half_open";
       this.#halfOpenInFlight = 0;
+      this.#epoch += 1;
     }
   }
 
@@ -96,7 +167,7 @@ export class CircuitBreaker {
     };
   }
 
-  #beforeCall(): void {
+  #beforeCall(): number {
     this.#maybeTransitionToHalfOpen();
     if (this.#state === "open") {
       throw new CircuitOpenError(`circuit breaker '${this.name}' is open`);
@@ -109,74 +180,116 @@ export class CircuitBreaker {
       }
       this.#halfOpenInFlight += 1;
     }
+    return this.#epoch;
   }
 
-  #recordSuccess(): void {
+  #recordSuccess(admittedEpoch: number): void {
+    if (admittedEpoch !== this.#epoch) {
+      return;
+    }
+    const wasHalfOpen = this.#state === "half_open";
     this.#state = "closed";
     this.#consecutiveFailures = 0;
     this.#openedAtMs = null;
     this.#halfOpenInFlight = 0;
+    if (wasHalfOpen) {
+      this.#epoch += 1;
+    }
   }
 
-  #recordFailure(): void {
+  #recordFailure(admittedEpoch: number): void {
+    if (admittedEpoch !== this.#epoch) {
+      return;
+    }
     this.#consecutiveFailures += 1;
     if (this.#state === "half_open" || this.#consecutiveFailures >= this.failureThreshold) {
       this.#state = "open";
       this.#openedAtMs = this.#clockMs();
       this.#halfOpenInFlight = 0;
+      this.#epoch += 1;
     }
   }
 
   call<T>(fn: () => T): T {
-    this.#beforeCall();
+    const admittedEpoch = this.#beforeCall();
     try {
       const value = fn();
-      this.#recordSuccess();
+      this.#recordSuccess(admittedEpoch);
       return value;
     } catch (err) {
-      this.#recordFailure();
+      this.#recordFailure(admittedEpoch);
       throw err;
     }
   }
 
   async callAsync<T>(fn: () => Promise<T>): Promise<T> {
-    this.#beforeCall();
+    const admittedEpoch = this.#beforeCall();
     try {
       const value = await fn();
-      this.#recordSuccess();
+      this.#recordSuccess(admittedEpoch);
       return value;
     } catch (err) {
-      this.#recordFailure();
+      this.#recordFailure(admittedEpoch);
       throw err;
     }
   }
 
   reset(): void {
-    this.#recordSuccess();
+    this.#state = "closed";
+    this.#consecutiveFailures = 0;
+    this.#openedAtMs = null;
+    this.#halfOpenInFlight = 0;
+    this.#epoch += 1;
   }
 }
 
 let tempCounter = 0;
+const MAX_TEMP_ATTEMPTS = 64;
 
 /** Write UTF-8 text or bytes to a sibling temp file, fsync, and atomically rename into `path`. */
 export function atomicWriteFile(path: string, data: string | Uint8Array, fsync = true): void {
   const parent = dirname(path);
   mkdirSync(parent, { recursive: true });
-  tempCounter += 1;
-  const tmpPath = join(parent, `.norma-tmp-${process.pid}-${tempCounter}`);
-  const fd = openSync(tmpPath, "wx", 0o644);
+
+  let tmpPath = "";
+  let fd: number | null = null;
+  for (let attempt = 0; attempt < MAX_TEMP_ATTEMPTS; attempt += 1) {
+    tempCounter += 1;
+    const candidate = join(parent, `.norma-tmp-${process.pid}-${tempCounter}-${randomHex(8)}`);
+    try {
+      fd = openSync(candidate, "wx", 0o644);
+      tmpPath = candidate;
+      break;
+    } catch (err) {
+      if (isErrnoCode(err, "EEXIST") && attempt + 1 < MAX_TEMP_ATTEMPTS) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (fd === null) {
+    throw new NormaError(`failed to allocate unique temp file in '${parent}'`);
+  }
+
+  const bytes = encodeUtf8(data);
   try {
-    writeSync(fd, data);
+    writeAllSync(fd, bytes);
     if (fsync) {
       fsyncSync(fd);
     }
-    closeSync(fd);
+    const toClose = fd;
+    fd = null;
+    closeSync(toClose);
     renameSync(tmpPath, path);
   } catch (err) {
-    try {
-      closeSync(fd);
-    } catch {
-      // Ignore already-closed descriptor during error cleanup.
+    if (fd !== null) {
+      const toClose = fd;
+      fd = null;
+      try {
+        closeSync(toClose);
+      } catch {
+        // Best-effort cleanup on error path.
+      }
     }
     try {
       unlinkSync(tmpPath);

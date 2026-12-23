@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -29,8 +30,8 @@ class CircuitBreaker:
     ) -> None:
         if failure_threshold < 1:
             raise ValueError("failure_threshold must be >= 1")
-        if not (recovery_timeout_s >= 0):
-            raise ValueError("recovery_timeout_s must be >= 0")
+        if not math.isfinite(recovery_timeout_s) or recovery_timeout_s < 0:
+            raise ValueError("recovery_timeout_s must be finite and >= 0")
         if half_open_max_calls < 1:
             raise ValueError("half_open_max_calls must be >= 1")
         self.name = name
@@ -43,7 +44,7 @@ class CircuitBreaker:
         self._consecutive_failures = 0
         self._opened_at: float | None = None
         self._half_open_in_flight = 0
-        self._half_open_epoch = 0
+        self._epoch = 0
 
     @property
     def state(self) -> BreakerState:
@@ -88,9 +89,9 @@ class CircuitBreaker:
         ):
             self._state = "half_open"
             self._half_open_in_flight = 0
-            self._half_open_epoch += 1
+            self._epoch += 1
 
-    def _before_call(self) -> int | None:
+    def _before_call(self) -> tuple[int, bool]:
         with self._lock:
             self._maybe_transition_to_half_open()
             if self._state == "open":
@@ -101,45 +102,53 @@ class CircuitBreaker:
                         f"circuit breaker '{self.name}' half-open probe capacity exhausted"
                     )
                 self._half_open_in_flight += 1
-                return self._half_open_epoch
-            return None
+                return self._epoch, True
+            return self._epoch, False
 
-    def _release_half_open_probe(self, probe_epoch: int | None) -> None:
-        if probe_epoch is None:
+    def _release_half_open_probe(self, admitted_epoch: int, is_half_open: bool) -> None:
+        if not is_half_open:
             return
         with self._lock:
-            if self._state == "half_open" and self._half_open_epoch == probe_epoch:
+            if self._state == "half_open" and self._epoch == admitted_epoch:
                 self._half_open_in_flight = max(0, self._half_open_in_flight - 1)
 
-    def _record_success(self) -> None:
+    def _record_success(self, admitted_epoch: int) -> None:
         with self._lock:
+            if admitted_epoch != self._epoch:
+                return
+            was_half_open = self._state == "half_open"
             self._state = "closed"
             self._consecutive_failures = 0
             self._opened_at = None
             self._half_open_in_flight = 0
+            if was_half_open:
+                self._epoch += 1
 
-    def _record_failure(self) -> None:
+    def _record_failure(self, admitted_epoch: int) -> None:
         with self._lock:
+            if admitted_epoch != self._epoch:
+                return
             self._consecutive_failures += 1
             if self._state == "half_open" or self._consecutive_failures >= self._failure_threshold:
                 self._state = "open"
                 self._opened_at = self._clock()
                 self._half_open_in_flight = 0
+                self._epoch += 1
 
     @contextmanager
     def guard(self) -> Iterator[None]:
         """Protect a code block with the circuit breaker."""
-        probe_epoch = self._before_call()
+        admitted_epoch, is_half_open = self._before_call()
         try:
             yield
         except Exception:
-            self._record_failure()
+            self._record_failure(admitted_epoch)
             raise
         except BaseException:
-            self._release_half_open_probe(probe_epoch)
+            self._release_half_open_probe(admitted_epoch, is_half_open)
             raise
         else:
-            self._record_success()
+            self._record_success(admitted_epoch)
 
     def call(self, fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
         """Invoke ``fn`` through the circuit breaker."""
@@ -149,17 +158,17 @@ class CircuitBreaker:
     @asynccontextmanager
     async def aguard(self) -> AsyncIterator[None]:
         """Protect an async code block with the circuit breaker."""
-        probe_epoch = self._before_call()
+        admitted_epoch, is_half_open = self._before_call()
         try:
             yield
         except Exception:
-            self._record_failure()
+            self._record_failure(admitted_epoch)
             raise
         except BaseException:
-            self._release_half_open_probe(probe_epoch)
+            self._release_half_open_probe(admitted_epoch, is_half_open)
             raise
         else:
-            self._record_success()
+            self._record_success(admitted_epoch)
 
     async def acall(
         self,
@@ -173,4 +182,9 @@ class CircuitBreaker:
 
     def reset(self) -> None:
         """Manually reset the breaker to ``closed``."""
-        self._record_success()
+        with self._lock:
+            self._state = "closed"
+            self._consecutive_failures = 0
+            self._opened_at = None
+            self._half_open_in_flight = 0
+            self._epoch += 1

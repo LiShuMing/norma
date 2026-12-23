@@ -7,6 +7,75 @@ import { isIP } from "node:net";
 import { GuardrailViolationError } from "./errors.ts";
 
 const REDACTED = "[REDACTED]";
+const PEM_BEGIN = "-----BEGIN ";
+const PEM_END = "-----END ";
+const PEM_KEY_SUFFIX = "PRIVATE KEY";
+const PEM_TRAILER = "-----";
+const PEM_PRIVATE_KEY_PATTERN =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+
+function isPemLabelCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code === 32;
+}
+
+function matchPemMarkerEnd(text: string, start: number, prefix: string): number | null {
+  const labelStart = start + prefix.length;
+  let j = labelStart;
+  while (j < text.length && isPemLabelCode(text.charCodeAt(j))) {
+    j += 1;
+  }
+  const label = text.slice(labelStart, j);
+  if (label.endsWith(PEM_KEY_SUFFIX) && text.startsWith(PEM_TRAILER, j)) {
+    return j + PEM_TRAILER.length;
+  }
+  return null;
+}
+
+function findNextPemFooterEnd(text: string, start: number): number | null {
+  let search = start;
+  while (true) {
+    const endIdx = text.indexOf(PEM_END, search);
+    if (endIdx === -1) {
+      return null;
+    }
+    const footerEnd = matchPemMarkerEnd(text, endIdx, PEM_END);
+    if (footerEnd !== null) {
+      return footerEnd;
+    }
+    search = endIdx + PEM_END.length;
+  }
+}
+
+function redactPemBlocks(text: string, replacement: string): string {
+  if (!text.includes(PEM_BEGIN)) {
+    return text;
+  }
+  const chunks: string[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const beginIdx = text.indexOf(PEM_BEGIN, pos);
+    if (beginIdx === -1) {
+      chunks.push(text.slice(pos));
+      break;
+    }
+    const headerEnd = matchPemMarkerEnd(text, beginIdx, PEM_BEGIN);
+    if (headerEnd === null) {
+      const advance = beginIdx + PEM_BEGIN.length;
+      chunks.push(text.slice(pos, advance));
+      pos = advance;
+      continue;
+    }
+    const footerEnd = findNextPemFooterEnd(text, headerEnd);
+    if (footerEnd === null) {
+      // No closing PRIVATE KEY footer exists anywhere in the remaining text.
+      chunks.push(text.slice(pos));
+      break;
+    }
+    chunks.push(text.slice(pos, beginIdx), replacement);
+    pos = footerEnd;
+  }
+  return chunks.join("");
+}
 
 export const DEFAULT_SENSITIVE_KEYS: ReadonlySet<string> = new Set([
   "api_key",
@@ -33,7 +102,7 @@ export interface RedactionRule {
 export const DEFAULT_REDACTION_RULES: readonly RedactionRule[] = [
   {
     name: "pem_private_key",
-    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    pattern: PEM_PRIVATE_KEY_PATTERN,
     replacement: "[REDACTED:PRIVATE_KEY]",
   },
   {
@@ -100,7 +169,14 @@ export class Redactor {
       }
     }
     for (const rule of this.#rules) {
-      result = result.replace(rule.pattern, rule.replacement);
+      if (
+        rule.name === "pem_private_key" &&
+        rule.pattern.source === PEM_PRIVATE_KEY_PATTERN.source
+      ) {
+        result = redactPemBlocks(result, rule.replacement);
+      } else {
+        result = result.replace(rule.pattern, rule.replacement);
+      }
     }
     return result;
   }
@@ -139,50 +215,233 @@ const BLOCKED_HOSTS: ReadonlySet<string> = new Set([
   "metadata.google.internal",
 ]);
 
+function isNonPublicIPv4Octets(a: number, b: number, c: number, _d: number): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 0 && c === 2) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
+    a >= 224
+  );
+}
+
 function isNonPublicIPv4(ip: string): boolean {
   const parts = ip.split(".").map((part) => Number(part));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return true;
   }
-  const a = parts[0] ?? 0;
-  const b = parts[1] ?? 0;
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    a >= 224
-  );
+  return isNonPublicIPv4Octets(parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0, parts[3] ?? 0);
+}
+
+type IPv4PartKind = "non_numeric" | "valid" | "invalid_numeric";
+
+function parseIPv4Part(part: string): readonly [IPv4PartKind, number] {
+  if (part.length === 0) {
+    return ["non_numeric", 0];
+  }
+  const low = part.toLowerCase();
+  if (low.startsWith("0x")) {
+    const digits = low.slice(2);
+    if (digits.length === 0) {
+      return ["valid", 0];
+    }
+    if (!/^[0-9a-f]+$/.test(digits)) {
+      return ["non_numeric", 0];
+    }
+    const val = Number.parseInt(digits, 16);
+    if (!Number.isSafeInteger(val)) {
+      return ["invalid_numeric", 0];
+    }
+    return ["valid", val];
+  }
+  if (low.startsWith("0") && low.length > 1) {
+    if (!/^[0-9]+$/.test(low)) {
+      return ["non_numeric", 0];
+    }
+    if (!/^[0-7]+$/.test(low)) {
+      return ["invalid_numeric", 0];
+    }
+    const val = Number.parseInt(low, 8);
+    if (!Number.isSafeInteger(val)) {
+      return ["invalid_numeric", 0];
+    }
+    return ["valid", val];
+  }
+  if (!/^[0-9]+$/.test(low)) {
+    return ["non_numeric", 0];
+  }
+  const val = Number.parseInt(low, 10);
+  if (!Number.isSafeInteger(val)) {
+    return ["invalid_numeric", 0];
+  }
+  return ["valid", val];
+}
+
+function parseAlternativeIPv4(host: string): readonly [number, number, number, number] | null {
+  const parts = host.split(".");
+  const last = parts[parts.length - 1] ?? "";
+  const [lastKind] = parseIPv4Part(last);
+  if (lastKind === "non_numeric") {
+    return null;
+  }
+  if (parts.length > 4) {
+    throw new GuardrailViolationError(`SSRF guard blocked invalid numeric IPv4 host '${host}'`);
+  }
+  const nums: number[] = [];
+  for (const part of parts) {
+    const [kind, val] = parseIPv4Part(part);
+    if (kind !== "valid") {
+      throw new GuardrailViolationError(`SSRF guard blocked invalid numeric IPv4 host '${host}'`);
+    }
+    nums.push(val);
+  }
+  for (let i = 0; i < nums.length - 1; i += 1) {
+    if ((nums[i] ?? 0) > 255) {
+      throw new GuardrailViolationError(`SSRF guard blocked invalid numeric IPv4 host '${host}'`);
+    }
+  }
+  const maxLast = 256 ** (5 - nums.length);
+  const lastVal = nums[nums.length - 1] ?? 0;
+  if (lastVal >= maxLast) {
+    throw new GuardrailViolationError(`SSRF guard blocked invalid numeric IPv4 host '${host}'`);
+  }
+  let ipv4 = lastVal;
+  for (let i = 0; i < nums.length - 1; i += 1) {
+    ipv4 += (nums[i] ?? 0) * 256 ** (3 - i);
+  }
+  return [
+    Math.floor(ipv4 / 16_777_216) & 0xff,
+    Math.floor(ipv4 / 65_536) & 0xff,
+    Math.floor(ipv4 / 256) & 0xff,
+    ipv4 & 0xff,
+  ];
+}
+
+function parseIPv6Segments(raw: string): Uint16Array | null {
+  const ip = raw.toLowerCase();
+  if (ip.length === 0 || ip.includes("%")) {
+    return null;
+  }
+
+  let working = ip;
+  let embeddedV4: readonly [number, number] | null = null;
+  const lastColon = working.lastIndexOf(":");
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes(".")) {
+    const v4Part = working.slice(lastColon + 1);
+    if (isIP(v4Part) !== 4) {
+      return null;
+    }
+    const octets = v4Part.split(".").map((p) => Number(p));
+    if (octets.length !== 4) {
+      return null;
+    }
+    embeddedV4 = [
+      ((octets[0] ?? 0) << 8) | (octets[1] ?? 0),
+      ((octets[2] ?? 0) << 8) | (octets[3] ?? 0),
+    ];
+    working = working.slice(0, lastColon);
+    if (working.endsWith(":")) {
+      working = `${working}:`;
+    }
+  }
+
+  const targetCount = embeddedV4 === null ? 8 : 6;
+  const halves = working.split("::");
+  if (halves.length > 2) {
+    return null;
+  }
+
+  const parseSide = (side: string): number[] | null => {
+    if (side.length === 0) {
+      return [];
+    }
+    const labels = side.split(":");
+    const out: number[] = [];
+    for (const label of labels) {
+      if (label.length === 0 || label.length > 4 || !/^[0-9a-f]+$/.test(label)) {
+        return null;
+      }
+      out.push(Number.parseInt(label, 16));
+    }
+    return out;
+  };
+
+  const left = parseSide(halves[0] ?? "");
+  if (left === null) {
+    return null;
+  }
+
+  let segments: number[];
+  if (halves.length === 1) {
+    if (left.length !== targetCount) {
+      return null;
+    }
+    segments = left;
+  } else {
+    const right = parseSide(halves[1] ?? "");
+    if (right === null) {
+      return null;
+    }
+    const missing = targetCount - (left.length + right.length);
+    if (missing < 1) {
+      return null;
+    }
+    segments = [...left, ...new Array<number>(missing).fill(0), ...right];
+  }
+
+  if (embeddedV4 !== null) {
+    segments.push(embeddedV4[0], embeddedV4[1]);
+  }
+  if (segments.length !== 8) {
+    return null;
+  }
+  return Uint16Array.from(segments);
 }
 
 function isNonPublicIPv6(raw: string): boolean {
-  const ip = raw.toLowerCase();
-  if (ip === "::" || ip === "::1") {
+  const s = parseIPv6Segments(raw);
+  if (s === null) {
     return true;
   }
-  if (ip.startsWith("::ffff:")) {
-    const mapped = ip.slice(7);
-    if (isIP(mapped) === 4) {
-      return isNonPublicIPv4(mapped);
-    }
+  const s0 = s[0] ?? 0;
+  const s1 = s[1] ?? 0;
+  const s2 = s[2] ?? 0;
+  const s3 = s[3] ?? 0;
+  const s4 = s[4] ?? 0;
+  const s5 = s[5] ?? 0;
+  const s6 = s[6] ?? 0;
+  const s7 = s[7] ?? 0;
+
+  // ::ffff:0:0/96 (IPv4-mapped IPv6, including WHATWG hex-normalized ::ffff:7f00:1)
+  if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0xffff) {
+    return isNonPublicIPv4Octets((s6 >> 8) & 0xff, s6 & 0xff, (s7 >> 8) & 0xff, s7 & 0xff);
   }
-  const firstHextet = ip.split(":")[0] ?? "";
-  if (firstHextet.startsWith("fc") || firstHextet.startsWith("fd")) {
+  // ::/96 (unspecified ::, loopback ::1, and IPv4-compatible ::a.b.c.d)
+  if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0) {
     return true;
   }
+  // 64:ff9b::/96 (NAT64 well-known) and 64:ff9b:1::/48 (NAT64 local-use)
   if (
-    firstHextet.startsWith("fe8") ||
-    firstHextet.startsWith("fe9") ||
-    firstHextet.startsWith("fea") ||
-    firstHextet.startsWith("feb") ||
-    firstHextet.startsWith("ff")
+    s0 === 0x0064 &&
+    s1 === 0xff9b &&
+    ((s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0) || s2 === 0x0001)
   ) {
     return true;
   }
-  return false;
+  // 100::/64 (discard-only) and 2001:db8::/32 (documentation)
+  if ((s0 === 0x0100 && s1 === 0 && s2 === 0 && s3 === 0) || (s0 === 0x2001 && s1 === 0x0db8)) {
+    return true;
+  }
+  // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast)
+  return (s0 & 0xfe00) === 0xfc00 || (s0 & 0xffc0) === 0xfe80 || (s0 & 0xff00) === 0xff00;
 }
 
 /**
@@ -193,6 +452,12 @@ export function validatePublicHttpUrl(rawUrl: string, allowHttp = false): string
   const cleaned = rawUrl.trim();
   if (cleaned.length === 0) {
     throw new GuardrailViolationError("URL must be non-empty");
+  }
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const code = cleaned.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      throw new GuardrailViolationError(`URL contains control characters: '${rawUrl}'`);
+    }
   }
   let parsed: URL;
   try {
@@ -211,6 +476,9 @@ export function validatePublicHttpUrl(rawUrl: string, allowHttp = false): string
   if (host.length === 0) {
     throw new GuardrailViolationError(`URL is missing a hostname: '${rawUrl}'`);
   }
+  if (host.includes("%")) {
+    throw new GuardrailViolationError(`SSRF guard blocked zoned IPv6 host '${host}'`);
+  }
   if (
     BLOCKED_HOSTS.has(host) ||
     host.endsWith(".localhost") ||
@@ -225,6 +493,12 @@ export function validatePublicHttpUrl(rawUrl: string, allowHttp = false): string
   }
   if (ipFamily === 6 && isNonPublicIPv6(host)) {
     throw new GuardrailViolationError(`SSRF guard blocked non-public IP '${host}'`);
+  }
+  if (ipFamily === 0) {
+    const altOctets = parseAlternativeIPv4(host);
+    if (altOctets !== null && isNonPublicIPv4Octets(...altOctets)) {
+      throw new GuardrailViolationError(`SSRF guard blocked non-public IP '${altOctets.join(".")}'`);
+    }
   }
   return cleaned;
 }

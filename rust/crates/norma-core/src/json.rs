@@ -4,6 +4,11 @@ use std::collections::BTreeMap;
 
 use crate::error::{NormaError, Result};
 
+/// Maximum JSON container nesting depth accepted by [`JsonValue::parse`].
+pub const MAX_JSON_DEPTH: usize = 128;
+
+const MAX_SAFE_INT_FLOAT: f64 = 9_007_199_254_740_992.0; // 2^53
+
 /// Dynamic JSON value tree used by zero-dependency contract codecs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
@@ -11,7 +16,11 @@ pub enum JsonValue {
     Null,
     /// JSON boolean.
     Bool(bool),
-    /// JSON integer or floating-point number stored as `f64` (plus exact integer indicator).
+    /// Exact signed 64-bit JSON integer.
+    Int(i64),
+    /// Exact unsigned 64-bit JSON integer (for integers `> i64::MAX`).
+    UInt(u64),
+    /// JSON floating-point number (plus legacy integer indicator for compatibility).
     Number(f64, bool),
     /// JSON UTF-8 string.
     String(String),
@@ -22,11 +31,14 @@ pub enum JsonValue {
 }
 
 impl JsonValue {
-    /// Parse a single JSON value from `input`, failing on syntax errors or trailing tokens.
+    /// Parse a single JSON value from `input`, failing on syntax errors, nesting depth
+    /// overflow, or trailing tokens.
     pub fn parse(input: &str) -> Result<Self> {
         let mut parser = Parser {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         let value = parser.parse_value()?;
         parser.skip_ws();
@@ -38,10 +50,22 @@ impl JsonValue {
         Ok(value)
     }
 
+    /// Serialize this JSON value into a compact deterministic RFC 8259 JSON string,
+    /// failing closed if the tree contains non-finite numbers (`NaN` / `±Infinity`) or
+    /// exceeds [`MAX_JSON_DEPTH`].
+    pub fn try_to_json_string(&self) -> Result<String> {
+        let mut out = String::new();
+        self.try_write_to(&mut out, 0)?;
+        Ok(out)
+    }
+
     /// Serialize this JSON value into a compact deterministic JSON string.
+    ///
+    /// Any non-finite `f64` value is emitted as `null` to avoid producing invalid JSON;
+    /// callers requiring fail-closed rejection should use [`JsonValue::try_to_json_string`].
     pub fn to_json_string(&self) -> String {
         let mut out = String::new();
-        self.write_to(&mut out);
+        self.write_to_lossy(&mut out);
         out
     }
 
@@ -77,10 +101,18 @@ impl JsonValue {
         }
     }
 
-    /// Extract `i64` if this value is an integral JSON number.
+    /// Extract exact `i64` if this value is an integral JSON number representable as `i64`.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Self::Number(n, true) if n.is_finite() => Some(*n as i64),
+            Self::Int(i) => Some(*i),
+            Self::UInt(u) => i64::try_from(*u).ok(),
+            Self::Number(n, true)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && (-MAX_SAFE_INT_FLOAT..=MAX_SAFE_INT_FLOAT).contains(n) =>
+            {
+                Some(*n as i64)
+            }
             _ => None,
         }
     }
@@ -88,21 +120,41 @@ impl JsonValue {
     /// Extract `f64` if this value is any finite JSON number.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
+            Self::Int(i) => Some(*i as f64),
+            Self::UInt(u) => Some(*u as f64),
             Self::Number(n, _) if n.is_finite() => Some(*n),
             _ => None,
         }
     }
 
-    fn write_to(&self, out: &mut String) {
+    fn write_finite_f64(n: f64, out: &mut String) {
+        if n == 0.0 {
+            out.push('0');
+        } else if n.fract() == 0.0 && (-MAX_SAFE_INT_FLOAT..=MAX_SAFE_INT_FLOAT).contains(&n) {
+            out.push_str(&(n as i64).to_string());
+        } else {
+            out.push_str(&n.to_string());
+        }
+    }
+
+    fn try_write_to(&self, out: &mut String, depth: usize) -> Result<()> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(NormaError::ContractValidation(
+                "maximum JSON nesting depth exceeded".to_string(),
+            ));
+        }
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Self::Number(n, is_int) => {
-                if *is_int && n.fract() == 0.0 {
-                    out.push_str(&(*n as i64).to_string());
-                } else {
-                    out.push_str(&n.to_string());
+            Self::Int(i) => out.push_str(&i.to_string()),
+            Self::UInt(u) => out.push_str(&u.to_string()),
+            Self::Number(n, _) => {
+                if !n.is_finite() {
+                    return Err(NormaError::ContractValidation(
+                        "non-finite JSON number cannot be serialized".to_string(),
+                    ));
                 }
+                Self::write_finite_f64(*n, out);
             }
             Self::String(s) => write_escaped_str(s, out),
             Self::Array(items) => {
@@ -111,7 +163,7 @@ impl JsonValue {
                     if i > 0 {
                         out.push(',');
                     }
-                    item.write_to(out);
+                    item.try_write_to(out, depth + 1)?;
                 }
                 out.push(']');
             }
@@ -123,7 +175,47 @@ impl JsonValue {
                     }
                     write_escaped_str(k, out);
                     out.push(':');
-                    v.write_to(out);
+                    v.try_write_to(out, depth + 1)?;
+                }
+                out.push('}');
+            }
+        }
+        Ok(())
+    }
+
+    fn write_to_lossy(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Int(i) => out.push_str(&i.to_string()),
+            Self::UInt(u) => out.push_str(&u.to_string()),
+            Self::Number(n, _) => {
+                if !n.is_finite() {
+                    out.push_str("null");
+                } else {
+                    Self::write_finite_f64(*n, out);
+                }
+            }
+            Self::String(s) => write_escaped_str(s, out),
+            Self::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_to_lossy(out);
+                }
+                out.push(']');
+            }
+            Self::Object(map) => {
+                out.push('{');
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_escaped_str(k, out);
+                    out.push(':');
+                    v.write_to_lossy(out);
                 }
                 out.push('}');
             }
@@ -137,6 +229,8 @@ fn write_escaped_str(s: &str, out: &mut String) {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -150,8 +244,10 @@ fn write_escaped_str(s: &str, out: &mut String) {
 }
 
 struct Parser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -165,6 +261,25 @@ impl<'a> Parser<'a> {
 
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(NormaError::ContractValidation(
+                "short unicode escape".to_string(),
+            ));
+        }
+        let slice = &self.bytes[self.pos..self.pos + 4];
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err(NormaError::ContractValidation(
+                "invalid hex escape".to_string(),
+            ));
+        }
+        let hex = &self.input[self.pos..self.pos + 4];
+        let code = u32::from_str_radix(hex, 16)
+            .map_err(|_| NormaError::ContractValidation("invalid hex escape".to_string()))?;
+        self.pos += 4;
+        Ok(code)
     }
 
     fn parse_value(&mut self) -> Result<JsonValue> {
@@ -210,6 +325,20 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let mut out = String::new();
         while self.pos < self.bytes.len() {
+            let run_start = self.pos;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos > run_start {
+                out.push_str(&self.input[run_start..self.pos]);
+            }
+            if self.pos >= self.bytes.len() {
+                break;
+            }
             let b = self.bytes[self.pos];
             self.pos += 1;
             match b {
@@ -232,25 +361,42 @@ impl<'a> Parser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err(NormaError::ContractValidation(
-                                    "short unicode escape".to_string(),
-                                ));
-                            }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.pos + 2 > self.bytes.len()
+                                    || self.bytes[self.pos] != b'\\'
+                                    || self.bytes[self.pos + 1] != b'u'
+                                {
+                                    return Err(NormaError::ContractValidation(
+                                        "unpaired high surrogate in JSON string".to_string(),
+                                    ));
+                                }
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(NormaError::ContractValidation(
+                                        "invalid low surrogate in JSON string".to_string(),
+                                    ));
+                                }
+                                let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                let ch = char::from_u32(combined).ok_or_else(|| {
                                     NormaError::ContractValidation(
-                                        "invalid unicode escape".to_string(),
+                                        "invalid unicode scalar".to_string(),
                                     )
                                 })?;
-                            let code = u32::from_str_radix(hex, 16).map_err(|_| {
-                                NormaError::ContractValidation("invalid hex escape".to_string())
-                            })?;
-                            self.pos += 4;
-                            let ch = char::from_u32(code).ok_or_else(|| {
-                                NormaError::ContractValidation("invalid unicode scalar".to_string())
-                            })?;
-                            out.push(ch);
+                                out.push(ch);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(NormaError::ContractValidation(
+                                    "lone low surrogate in JSON string".to_string(),
+                                ));
+                            } else {
+                                let ch = char::from_u32(code).ok_or_else(|| {
+                                    NormaError::ContractValidation(
+                                        "invalid unicode scalar".to_string(),
+                                    )
+                                })?;
+                                out.push(ch);
+                            }
                         }
                         _ => {
                             return Err(NormaError::ContractValidation(
@@ -264,18 +410,7 @@ impl<'a> Parser<'a> {
                         "unescaped control character in JSON string".to_string(),
                     ));
                 }
-                _ => {
-                    // Rewind 1 byte and read valid UTF-8 char.
-                    self.pos -= 1;
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| {
-                        NormaError::ContractValidation("invalid UTF-8 in JSON string".to_string())
-                    })?;
-                    let ch = rest.chars().next().ok_or_else(|| {
-                        NormaError::ContractValidation("unexpected EOF in string".to_string())
-                    })?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
+                _ => unreachable!("loop breaks only on quote, backslash, or control byte"),
             }
         }
         Err(NormaError::ContractValidation(
@@ -288,41 +423,69 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        let mut is_int = true;
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() {
+        match self.peek() {
+            Some(b'0') => {
                 self.pos += 1;
-            } else {
-                break;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(NormaError::ContractValidation(
+                        "leading zero in JSON number".to_string(),
+                    ));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(NormaError::ContractValidation(
+                    "expected digit in JSON number".to_string(),
+                ));
             }
         }
+
+        let mut has_frac_or_exp = false;
         if self.peek() == Some(b'.') {
-            is_int = false;
+            has_frac_or_exp = true;
             self.pos += 1;
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(NormaError::ContractValidation(
+                    "expected digit after decimal point in JSON number".to_string(),
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_int = false;
+            has_frac_or_exp = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(NormaError::ContractValidation(
+                    "expected digit in JSON number exponent".to_string(),
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
             }
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| NormaError::ContractValidation("invalid number utf8".to_string()))?;
+
+        let slice = &self.input[start..self.pos];
+        if !has_frac_or_exp {
+            if slice == "-0" {
+                return Ok(JsonValue::Int(0));
+            }
+            if let Ok(i) = slice.parse::<i64>() {
+                return Ok(JsonValue::Int(i));
+            }
+            if let Ok(u) = slice.parse::<u64>() {
+                return Ok(JsonValue::UInt(u));
+            }
+        }
         let val = slice.parse::<f64>().map_err(|_| {
             NormaError::ContractValidation(format!("invalid JSON number: {slice:?}"))
         })?;
@@ -331,68 +494,88 @@ impl<'a> Parser<'a> {
                 "non-finite JSON number".to_string(),
             ));
         }
-        Ok(JsonValue::Number(val, is_int))
+        Ok(JsonValue::Number(val, false))
     }
 
     fn parse_array(&mut self) -> Result<JsonValue> {
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(NormaError::ContractValidation(
+                "maximum JSON nesting depth exceeded".to_string(),
+            ));
         }
-        loop {
-            items.push(self.parse_value()?);
+        self.depth += 1;
+        let res = (|| {
+            self.pos += 1; // '['
+            let mut items = Vec::new();
             self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => {
-                    return Err(NormaError::ContractValidation(
-                        "expected ',' or ']' in JSON array".to_string(),
-                    ));
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(JsonValue::Array(items));
+            }
+            loop {
+                items.push(self.parse_value()?);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Array(items));
+                    }
+                    _ => {
+                        return Err(NormaError::ContractValidation(
+                            "expected ',' or ']' in JSON array".to_string(),
+                        ));
+                    }
                 }
             }
-        }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_object(&mut self) -> Result<JsonValue> {
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(NormaError::ContractValidation(
+                "maximum JSON nesting depth exceeded".to_string(),
+            ));
         }
-        loop {
+        self.depth += 1;
+        let res = (|| {
+            self.pos += 1; // '{'
+            let mut map = BTreeMap::new();
             self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(NormaError::ContractValidation(
-                    "expected ':' in JSON object".to_string(),
-                ));
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(JsonValue::Object(map));
             }
-            self.pos += 1;
-            let value = self.parse_value()?;
-            map.insert(key, value);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => {
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
                     return Err(NormaError::ContractValidation(
-                        "expected ',' or '}' in JSON object".to_string(),
+                        "expected ':' in JSON object".to_string(),
                     ));
                 }
+                self.pos += 1;
+                let value = self.parse_value()?;
+                map.insert(key, value);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Object(map));
+                    }
+                    _ => {
+                        return Err(NormaError::ContractValidation(
+                            "expected ',' or '}' in JSON object".to_string(),
+                        ));
+                    }
+                }
             }
-        }
+        })();
+        self.depth -= 1;
+        res
     }
 }

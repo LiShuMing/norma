@@ -4,17 +4,338 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from norma.core.errors import VectorValidationError
+from norma.core.errors import NormaError, VectorValidationError
 
 VectorMetric = Literal["cosine", "dot", "l2"]
 GenerationStatus = Literal["building", "active", "retired", "failed"]
 UsageOperation = Literal["chat", "embedding", "rerank", "tool"]
 UsageStatus = Literal["ok", "error"]
+
+_MAX_VECTOR_DIMENSION = 16384
+_RFC3339_RE = re.compile(
+    r"\A(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))\Z"
+)
+
+
+class ContractValidationError(NormaError, ValueError):
+    """Raised when a contract dictionary fails schema validation."""
+
+
+def _is_valid_rfc3339(value: str) -> bool:
+    """Return True if ``value`` is a strict RFC 3339 date-time string with timezone."""
+    match = _RFC3339_RE.fullmatch(value)
+    if match is None:
+        return False
+    year = int(match.group(1))
+    month = int(match.group(2))
+    day = int(match.group(3))
+    hour = int(match.group(4))
+    minute = int(match.group(5))
+    second = int(match.group(6))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return False
+    if match.group(7) is not None:
+        off_h = int(match.group(8))
+        off_m = int(match.group(9))
+        if not (0 <= off_h <= 23 and 0 <= off_m <= 59):
+            return False
+    try:
+        datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        return False
+    return True
+
+
+def _require_mapping(data: Any) -> Mapping[str, Any]:
+    if not isinstance(data, Mapping):
+        raise ContractValidationError("expected JSON object")
+    for key in data:
+        if not isinstance(key, str):
+            raise ContractValidationError("contract object keys must be strings")
+    return data
+
+
+def _reject_unknown_keys(data: Mapping[str, Any], allowed: frozenset[str]) -> None:
+    for key in data:
+        if key not in allowed:
+            raise ContractValidationError(f"unknown contract field '{key}'")
+
+
+def _require_schema_v1(data: Mapping[str, Any]) -> int:
+    if "schema_version" not in data:
+        raise ContractValidationError("missing required field 'schema_version'")
+    val = data["schema_version"]
+    if isinstance(val, bool) or not isinstance(val, int) or val != 1:
+        raise ContractValidationError("schema_version must be 1")
+    return 1
+
+
+def _require_non_empty_str(data: Mapping[str, Any], key: str) -> str:
+    if key not in data:
+        raise ContractValidationError(f"missing required field '{key}'")
+    val = data[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ContractValidationError(f"field '{key}' must be a non-empty string")
+    return val
+
+
+def _require_str(data: Mapping[str, Any], key: str) -> str:
+    if key not in data:
+        raise ContractValidationError(f"missing required field '{key}'")
+    val = data[key]
+    if not isinstance(val, str):
+        raise ContractValidationError(f"field '{key}' must be a string")
+    return val
+
+
+def _optional_non_empty_str(data: Mapping[str, Any], key: str, default: str) -> str:
+    if key not in data:
+        return default
+    val = data[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ContractValidationError(f"field '{key}' must be a non-empty string")
+    return val
+
+
+def _optional_str(data: Mapping[str, Any], key: str, default: str) -> str:
+    if key not in data:
+        return default
+    val = data[key]
+    if not isinstance(val, str):
+        raise ContractValidationError(f"field '{key}' must be a string")
+    return val
+
+
+def _optional_nullable_str(data: Mapping[str, Any], key: str) -> str | None:
+    if key not in data or data[key] is None:
+        return None
+    val = data[key]
+    if not isinstance(val, str):
+        raise ContractValidationError(f"field '{key}' must be string or null")
+    return val
+
+
+def _require_datetime(data: Mapping[str, Any], key: str) -> str:
+    val = _require_non_empty_str(data, key)
+    if not _is_valid_rfc3339(val):
+        raise ContractValidationError(f"field '{key}' must be a valid RFC 3339 date-time")
+    return val
+
+
+def _optional_nullable_datetime(data: Mapping[str, Any], key: str) -> str | None:
+    val = _optional_nullable_str(data, key)
+    if val is not None and not _is_valid_rfc3339(val):
+        raise ContractValidationError(f"field '{key}' must be a valid RFC 3339 date-time")
+    return val
+
+
+def _require_int(
+    data: Mapping[str, Any],
+    key: str,
+    *,
+    min_value: int,
+    max_value: int | None = None,
+) -> int:
+    if key not in data:
+        raise ContractValidationError(f"missing required field '{key}'")
+    val = data[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_value:
+        raise ContractValidationError(f"field '{key}' must be an integer >= {min_value}")
+    if max_value is not None and val > max_value:
+        raise ContractValidationError(f"field '{key}' must be <= {max_value}")
+    return val
+
+
+def _optional_int(
+    data: Mapping[str, Any],
+    key: str,
+    default: int,
+    *,
+    min_value: int,
+) -> int:
+    if key not in data:
+        return default
+    val = data[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_value:
+        raise ContractValidationError(f"field '{key}' must be an integer >= {min_value}")
+    return val
+
+
+def _require_number(
+    data: Mapping[str, Any],
+    key: str,
+    *,
+    min_value: float,
+    max_value: float | None = None,
+) -> float:
+    if key not in data:
+        raise ContractValidationError(f"missing required field '{key}'")
+    val = data[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ContractValidationError(f"field '{key}' must be a finite number")
+    num = float(val)
+    if not math.isfinite(num) or num < min_value or (max_value is not None and num > max_value):
+        raise ContractValidationError(f"field '{key}' is out of range")
+    return num
+
+
+def _optional_number(
+    data: Mapping[str, Any],
+    key: str,
+    default: float,
+    *,
+    min_value: float,
+    max_value: float | None = None,
+) -> float:
+    if key not in data:
+        return default
+    val = data[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ContractValidationError(f"field '{key}' must be a finite number")
+    num = float(val)
+    if not math.isfinite(num) or num < min_value or (max_value is not None and num > max_value):
+        raise ContractValidationError(f"field '{key}' is out of range")
+    return num
+
+
+def _optional_bool(data: Mapping[str, Any], key: str, default: bool) -> bool:
+    if key not in data:
+        return default
+    val = data[key]
+    if not isinstance(val, bool):
+        raise ContractValidationError(f"field '{key}' must be boolean")
+    return val
+
+
+def _optional_object(data: Mapping[str, Any], key: str) -> dict[str, Any]:
+    if key not in data:
+        return {}
+    val = data[key]
+    if not isinstance(val, Mapping):
+        raise ContractValidationError(f"field '{key}' must be an object")
+    for k in val:
+        if not isinstance(k, str):
+            raise ContractValidationError(f"field '{key}' keys must be strings")
+    return dict(val)
+
+
+def _parse_vector_metric(value: str) -> VectorMetric:
+    if value == "cosine":
+        return "cosine"
+    if value == "dot":
+        return "dot"
+    if value == "l2":
+        return "l2"
+    raise ContractValidationError(f"unsupported metric '{value}'")
+
+
+def _parse_generation_status(value: str) -> GenerationStatus:
+    if value == "building":
+        return "building"
+    if value == "active":
+        return "active"
+    if value == "retired":
+        return "retired"
+    if value == "failed":
+        return "failed"
+    raise ContractValidationError(f"unsupported status '{value}'")
+
+
+def _parse_usage_operation(value: str) -> UsageOperation:
+    if value == "chat":
+        return "chat"
+    if value == "embedding":
+        return "embedding"
+    if value == "rerank":
+        return "rerank"
+    if value == "tool":
+        return "tool"
+    raise ContractValidationError(f"unsupported operation '{value}'")
+
+
+def _parse_usage_status(value: str) -> UsageStatus:
+    if value == "ok":
+        return "ok"
+    if value == "error":
+        return "error"
+    raise ContractValidationError(f"unsupported status '{value}'")
+
+
+_VECTOR_GEN_KEYS = frozenset(
+    {
+        "schema_version",
+        "generation_id",
+        "tenant_id",
+        "namespace",
+        "model_id",
+        "dimension",
+        "metric",
+        "chunker_version",
+        "status",
+        "vector_count",
+        "created_at",
+        "activated_at",
+        "source_machine_id",
+    }
+)
+_SYNC_WATERMARK_KEYS = frozenset(
+    {
+        "schema_version",
+        "stream_id",
+        "tenant_id",
+        "namespace",
+        "source_machine_id",
+        "cursor",
+        "content_hash",
+        "rows_synced",
+        "metadata",
+        "updated_at",
+    }
+)
+_RECALL_RECORD_KEYS = frozenset(
+    {
+        "schema_version",
+        "record_id",
+        "tenant_id",
+        "namespace",
+        "kind",
+        "content",
+        "evidence_refs",
+        "confidence",
+        "metadata",
+        "tombstone",
+        "origin",
+        "source_machine_id",
+        "created_at",
+        "updated_at",
+    }
+)
+_USAGE_RECORD_KEYS = frozenset(
+    {
+        "schema_version",
+        "usage_id",
+        "tenant_id",
+        "namespace",
+        "provider",
+        "model",
+        "operation",
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "cost_usd",
+        "latency_ms",
+        "cache_hit",
+        "status",
+        "trace_id",
+        "created_at",
+    }
+)
 
 
 def utc_now_iso() -> str:
@@ -108,21 +429,25 @@ class VectorGeneration:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> VectorGeneration:
-        """Deserialize from a contract dictionary."""
+        """Deserialize and strictly validate from a contract dictionary."""
+        obj = _require_mapping(data)
+        _reject_unknown_keys(obj, _VECTOR_GEN_KEYS)
+        metric = _parse_vector_metric(_require_non_empty_str(obj, "metric"))
+        status = _parse_generation_status(_require_non_empty_str(obj, "status"))
         return cls(
-            schema_version=int(data.get("schema_version", 1)),
-            generation_id=str(data["generation_id"]),
-            tenant_id=str(data.get("tenant_id", "default")),
-            namespace=str(data.get("namespace", "default")),
-            model_id=str(data["model_id"]),
-            dimension=int(data["dimension"]),
-            metric=data.get("metric", "cosine"),
-            chunker_version=str(data.get("chunker_version", "v1")),
-            status=data.get("status", "building"),
-            vector_count=int(data.get("vector_count", 0)),
-            created_at=str(data["created_at"]),
-            activated_at=data.get("activated_at"),
-            source_machine_id=str(data.get("source_machine_id", "local")),
+            schema_version=_require_schema_v1(obj),
+            generation_id=_require_non_empty_str(obj, "generation_id"),
+            tenant_id=_optional_non_empty_str(obj, "tenant_id", "default"),
+            namespace=_require_non_empty_str(obj, "namespace"),
+            model_id=_require_non_empty_str(obj, "model_id"),
+            dimension=_require_int(obj, "dimension", min_value=1, max_value=_MAX_VECTOR_DIMENSION),
+            metric=metric,
+            chunker_version=_optional_str(obj, "chunker_version", "v1"),
+            status=status,
+            vector_count=_optional_int(obj, "vector_count", 0, min_value=0),
+            created_at=_require_datetime(obj, "created_at"),
+            activated_at=_optional_nullable_datetime(obj, "activated_at"),
+            source_machine_id=_optional_non_empty_str(obj, "source_machine_id", "local"),
         )
 
 
@@ -219,18 +544,20 @@ class SyncWatermark:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SyncWatermark:
-        """Deserialize from a contract dictionary."""
+        """Deserialize and strictly validate from a contract dictionary."""
+        obj = _require_mapping(data)
+        _reject_unknown_keys(obj, _SYNC_WATERMARK_KEYS)
         return cls(
-            schema_version=int(data.get("schema_version", 1)),
-            stream_id=str(data["stream_id"]),
-            tenant_id=str(data.get("tenant_id", "default")),
-            namespace=str(data.get("namespace", "default")),
-            source_machine_id=str(data.get("source_machine_id", "local")),
-            cursor=str(data["cursor"]),
-            content_hash=data.get("content_hash"),
-            rows_synced=int(data.get("rows_synced", 0)),
-            metadata=dict(data.get("metadata", {})),
-            updated_at=str(data["updated_at"]),
+            schema_version=_require_schema_v1(obj),
+            stream_id=_require_non_empty_str(obj, "stream_id"),
+            tenant_id=_optional_non_empty_str(obj, "tenant_id", "default"),
+            namespace=_optional_non_empty_str(obj, "namespace", "default"),
+            source_machine_id=_optional_non_empty_str(obj, "source_machine_id", "local"),
+            cursor=_require_str(obj, "cursor"),
+            content_hash=_optional_nullable_str(obj, "content_hash"),
+            rows_synced=_optional_int(obj, "rows_synced", 0, min_value=0),
+            metadata=_optional_object(obj, "metadata"),
+            updated_at=_require_datetime(obj, "updated_at"),
         )
 
 
@@ -274,22 +601,34 @@ class RecallRecord:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RecallRecord:
-        """Deserialize from a contract dictionary."""
+        """Deserialize and strictly validate from a contract dictionary."""
+        obj = _require_mapping(data)
+        _reject_unknown_keys(obj, _RECALL_RECORD_KEYS)
+        if "evidence_refs" not in obj:
+            raise ContractValidationError("missing required field 'evidence_refs'")
+        raw_refs = obj["evidence_refs"]
+        if not isinstance(raw_refs, (list, tuple)):
+            raise ContractValidationError("field 'evidence_refs' must be an array")
+        refs: list[str] = []
+        for item in raw_refs:
+            if not isinstance(item, str) or len(item) == 0:
+                raise ContractValidationError("evidence_refs items must be non-empty strings")
+            refs.append(item)
         return cls(
-            schema_version=int(data.get("schema_version", 1)),
-            record_id=str(data["record_id"]),
-            tenant_id=str(data.get("tenant_id", "default")),
-            namespace=str(data.get("namespace", "default")),
-            kind=str(data.get("kind", "fact")),
-            content=str(data["content"]),
-            evidence_refs=tuple(str(r) for r in data["evidence_refs"]),
-            confidence=float(data.get("confidence", 1.0)),
-            metadata=dict(data.get("metadata", {})),
-            tombstone=bool(data.get("tombstone", False)),
-            origin=str(data.get("origin", "local")),
-            source_machine_id=str(data.get("source_machine_id", "local")),
-            created_at=str(data["created_at"]),
-            updated_at=str(data["updated_at"]),
+            schema_version=_require_schema_v1(obj),
+            record_id=_require_non_empty_str(obj, "record_id"),
+            tenant_id=_optional_non_empty_str(obj, "tenant_id", "default"),
+            namespace=_require_non_empty_str(obj, "namespace"),
+            kind=_optional_non_empty_str(obj, "kind", "fact"),
+            content=_require_non_empty_str(obj, "content"),
+            evidence_refs=tuple(refs),
+            confidence=_optional_number(obj, "confidence", 1.0, min_value=0.0, max_value=1.0),
+            metadata=_optional_object(obj, "metadata"),
+            tombstone=_optional_bool(obj, "tombstone", False),
+            origin=_optional_non_empty_str(obj, "origin", "local"),
+            source_machine_id=_optional_non_empty_str(obj, "source_machine_id", "local"),
+            created_at=_require_datetime(obj, "created_at"),
+            updated_at=_require_datetime(obj, "updated_at"),
         )
 
 
@@ -351,24 +690,28 @@ class UsageRecord:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> UsageRecord:
-        """Deserialize from a contract dictionary."""
+        """Deserialize and strictly validate from a contract dictionary."""
+        obj = _require_mapping(data)
+        _reject_unknown_keys(obj, _USAGE_RECORD_KEYS)
+        operation = _parse_usage_operation(_require_non_empty_str(obj, "operation"))
+        status = _parse_usage_status(_optional_non_empty_str(obj, "status", "ok"))
         return cls(
-            schema_version=int(data.get("schema_version", 1)),
-            usage_id=str(data["usage_id"]),
-            tenant_id=str(data.get("tenant_id", "default")),
-            namespace=str(data.get("namespace", "default")),
-            provider=str(data["provider"]),
-            model=str(data["model"]),
-            operation=data["operation"],
-            input_tokens=int(data["input_tokens"]),
-            output_tokens=int(data["output_tokens"]),
-            cached_input_tokens=int(data.get("cached_input_tokens", 0)),
-            cost_usd=float(data.get("cost_usd", 0.0)),
-            latency_ms=float(data["latency_ms"]),
-            cache_hit=bool(data.get("cache_hit", False)),
-            status=data.get("status", "ok"),
-            trace_id=data.get("trace_id"),
-            created_at=str(data["created_at"]),
+            schema_version=_require_schema_v1(obj),
+            usage_id=_require_non_empty_str(obj, "usage_id"),
+            tenant_id=_optional_non_empty_str(obj, "tenant_id", "default"),
+            namespace=_optional_non_empty_str(obj, "namespace", "default"),
+            provider=_require_non_empty_str(obj, "provider"),
+            model=_require_non_empty_str(obj, "model"),
+            operation=operation,
+            input_tokens=_require_int(obj, "input_tokens", min_value=0),
+            output_tokens=_require_int(obj, "output_tokens", min_value=0),
+            cached_input_tokens=_optional_int(obj, "cached_input_tokens", 0, min_value=0),
+            cost_usd=_optional_number(obj, "cost_usd", 0.0, min_value=0.0),
+            latency_ms=_require_number(obj, "latency_ms", min_value=0.0),
+            cache_hit=_optional_bool(obj, "cache_hit", False),
+            status=status,
+            trace_id=_optional_nullable_str(obj, "trace_id"),
+            created_at=_require_datetime(obj, "created_at"),
         )
 
 

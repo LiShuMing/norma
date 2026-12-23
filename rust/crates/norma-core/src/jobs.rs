@@ -1,15 +1,19 @@
 //! Deterministic resilience primitives: three-state [`CircuitBreaker`] and atomic writes.
 
+use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::error::{NormaError, Result};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static MONO_ORIGIN: OnceLock<Instant> = OnceLock::new();
+const MAX_TEMP_ATTEMPTS: u64 = 64;
 
 /// State of a three-state [`CircuitBreaker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +47,37 @@ struct InnerState {
     consecutive_failures: usize,
     opened_at: Option<Duration>,
     half_open_in_flight: usize,
+    epoch: u64,
+}
+
+struct HalfOpenProbeGuard<'a, F>
+where
+    F: Fn() -> Duration,
+{
+    breaker: &'a CircuitBreaker<F>,
+    admitted_epoch: u64,
+    is_half_open: bool,
+    completed: bool,
+}
+
+impl<F> HalfOpenProbeGuard<'_, F>
+where
+    F: Fn() -> Duration,
+{
+    fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl<F> Drop for HalfOpenProbeGuard<'_, F>
+where
+    F: Fn() -> Duration,
+{
+    fn drop(&mut self) {
+        if !self.completed && self.is_half_open {
+            self.breaker.release_half_open_probe(self.admitted_epoch);
+        }
+    }
 }
 
 /// Thread-safe three-state circuit breaker with an injectable monotonic clock.
@@ -59,13 +94,11 @@ where
 }
 
 fn default_clock() -> Duration {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
+    MONO_ORIGIN.get_or_init(Instant::now).elapsed()
 }
 
 impl CircuitBreaker<fn() -> Duration> {
-    /// Construct a [`CircuitBreaker`] backed by the system clock.
+    /// Construct a [`CircuitBreaker`] backed by a process-wide monotonic clock.
     pub fn new(
         name: impl Into<String>,
         failure_threshold: usize,
@@ -121,6 +154,7 @@ where
                 consecutive_failures: 0,
                 opened_at: None,
                 half_open_in_flight: 0,
+                epoch: 0,
             }),
         })
     }
@@ -132,6 +166,7 @@ where
                 if elapsed >= self.recovery_timeout {
                     guard.state = BreakerState::HalfOpen;
                     guard.half_open_in_flight = 0;
+                    guard.epoch = guard.epoch.wrapping_add(1);
                 }
             }
         }
@@ -168,7 +203,7 @@ where
     where
         Op: FnOnce() -> std::result::Result<T, E>,
     {
-        {
+        let (admitted_epoch, is_half_open) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             self.maybe_transition_to_half_open(&mut guard);
             match guard.state {
@@ -186,18 +221,28 @@ where
                         ))));
                     }
                     guard.half_open_in_flight += 1;
+                    (guard.epoch, true)
                 }
-                BreakerState::Closed => {}
+                BreakerState::Closed => (guard.epoch, false),
             }
-        }
+        };
 
-        match op() {
+        let mut probe_guard = HalfOpenProbeGuard {
+            breaker: self,
+            admitted_epoch,
+            is_half_open,
+            completed: false,
+        };
+        let result = op();
+        probe_guard.disarm();
+
+        match result {
             Ok(val) => {
-                self.record_success();
+                self.record_success(admitted_epoch);
                 Ok(val)
             }
             Err(err) => {
-                self.record_failure();
+                self.record_failure(admitted_epoch);
                 Err(CallError::Operation(err))
             }
         }
@@ -205,19 +250,41 @@ where
 
     /// Manually reset the breaker to [`BreakerState::Closed`].
     pub fn reset(&self) {
-        self.record_success();
-    }
-
-    fn record_success(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.state = BreakerState::Closed;
         guard.consecutive_failures = 0;
         guard.opened_at = None;
         guard.half_open_in_flight = 0;
+        guard.epoch = guard.epoch.wrapping_add(1);
     }
 
-    fn record_failure(&self) {
+    fn release_half_open_probe(&self, admitted_epoch: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.state == BreakerState::HalfOpen && guard.epoch == admitted_epoch {
+            guard.half_open_in_flight = guard.half_open_in_flight.saturating_sub(1);
+        }
+    }
+
+    fn record_success(&self, admitted_epoch: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if admitted_epoch != guard.epoch {
+            return;
+        }
+        let was_half_open = guard.state == BreakerState::HalfOpen;
+        guard.state = BreakerState::Closed;
+        guard.consecutive_failures = 0;
+        guard.opened_at = None;
+        guard.half_open_in_flight = 0;
+        if was_half_open {
+            guard.epoch = guard.epoch.wrapping_add(1);
+        }
+    }
+
+    fn record_failure(&self, admitted_epoch: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if admitted_epoch != guard.epoch {
+            return;
+        }
         guard.consecutive_failures += 1;
         if guard.state == BreakerState::HalfOpen
             || guard.consecutive_failures >= self.failure_threshold
@@ -225,6 +292,7 @@ where
             guard.state = BreakerState::Open;
             guard.opened_at = Some((self.clock)());
             guard.half_open_in_flight = 0;
+            guard.epoch = guard.epoch.wrapping_add(1);
         }
     }
 }
@@ -238,6 +306,15 @@ pub enum CallError<E> {
     Operation(E),
 }
 
+fn unique_temp_suffix(pid: u32, seq: u64, attempt: u64) -> String {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(pid);
+    hasher.write_u64(seq);
+    hasher.write_u64(attempt);
+    let nonce = hasher.finish();
+    format!("{pid}-{seq}-{nonce:016x}")
+}
+
 /// Write `data` to a sibling temp file, optionally `sync_all`, and atomically rename into `path`.
 pub fn atomic_write_bytes(path: impl AsRef<Path>, data: &[u8], fsync: bool) -> Result<PathBuf> {
     let target = path.as_ref().to_path_buf();
@@ -248,14 +325,18 @@ pub fn atomic_write_bytes(path: impl AsRef<Path>, data: &[u8], fsync: bool) -> R
     let mut attempt: u64 = 0;
     let (tmp_path, mut file) = loop {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".norma-tmp-{pid}-{seq}-{attempt}"));
+        let suffix = unique_temp_suffix(pid, seq, attempt);
+        let candidate = parent.join(format!(".norma-tmp-{suffix}"));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&candidate)
         {
             Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 32 => {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempt + 1 < MAX_TEMP_ATTEMPTS =>
+            {
                 attempt += 1;
             }
             Err(err) => return Err(NormaError::Io(err)),

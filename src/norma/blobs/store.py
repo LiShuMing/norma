@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +13,32 @@ from pathlib import Path
 from norma.core.errors import BlobCorruptionError
 from norma.core.types import utc_now_iso
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+
+def _lstat_mode(path: Path) -> int | None:
+    """Return ``st_mode`` via ``lstat`` without following symlinks, or None if absent."""
+    try:
+        return os.lstat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _fsync_dir(path: Path) -> None:
+    """Best-effort directory fsync on POSIX systems after link/replace."""
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(path, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -47,6 +73,8 @@ def atomic_write_bytes(path: Path | str, data: bytes, *, fsync: bool = True) -> 
             if fsync:
                 os.fsync(handle.fileno())
         os.replace(tmp_path, target)
+        if fsync:
+            _fsync_dir(target.parent)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -78,7 +106,7 @@ class BlobMeta:
 
 def _validate_sha256(digest: str) -> str:
     cleaned = digest.strip().lower()
-    if not _SHA256_RE.match(cleaned):
+    if not _SHA256_RE.fullmatch(cleaned):
         raise ValueError(f"invalid sha256 digest: {digest!r}")
     return cleaned
 
@@ -106,8 +134,9 @@ class ContentAddressedBlobStore:
         return self._objects_dir / sha[:2] / sha
 
     def exists(self, digest: str) -> bool:
-        """Return True if an object with ``digest`` is stored."""
-        return self.path_for(digest).is_file()
+        """Return True if a regular object file with ``digest`` is stored."""
+        mode = _lstat_mode(self.path_for(digest))
+        return mode is not None and stat.S_ISREG(mode)
 
     def put(
         self,
@@ -115,23 +144,37 @@ class ContentAddressedBlobStore:
         *,
         media_type: str = "application/octet-stream",
     ) -> BlobMeta:
-        """Store ``data`` immutably by SHA-256. No disk write occurs if already present."""
+        """Store ``data`` immutably by SHA-256.
+
+        Verifies existing regular objects on the fast path, atomically heals
+        corrupted regular files, and fails closed on non-regular obstructions.
+        """
         digest = sha256_bytes(data)
         dest = self.path_for(digest)
-        if dest.is_file():
-            return BlobMeta(
-                sha256=digest,
-                size_bytes=len(data),
-                media_type=media_type,
-                uri=dest.as_uri(),
-                created=False,
-                created_at=utc_now_iso(),
-            )
+        existing_mode = _lstat_mode(dest)
+        if existing_mode is not None:
+            if not stat.S_ISREG(existing_mode):
+                raise BlobCorruptionError(
+                    f"blob destination '{digest}' is obstructed by a non-regular entry"
+                )
+            try:
+                if sha256_file(dest) == digest:
+                    return BlobMeta(
+                        sha256=digest,
+                        size_bytes=len(data),
+                        media_type=media_type,
+                        uri=dest.as_uri(),
+                        created=False,
+                        created_at=utc_now_iso(),
+                    )
+            except FileNotFoundError:
+                pass
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=".blob-", dir=dest.parent)
         staging = Path(tmp_name)
         created = False
+        staging_moved = False
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
@@ -141,10 +184,26 @@ class ContentAddressedBlobStore:
             try:
                 os.link(staging, dest)
                 created = True
+                if self._fsync:
+                    _fsync_dir(dest.parent)
             except FileExistsError:
-                created = False
+                dest_mode = _lstat_mode(dest)
+                if dest_mode is None or not stat.S_ISREG(dest_mode):
+                    raise BlobCorruptionError(
+                        f"blob destination '{digest}' is obstructed by a non-regular entry"
+                    ) from None
+                if sha256_file(dest) == digest:
+                    created = False
+                else:
+                    # Atomically heal corrupted regular file with verified staged bytes.
+                    os.replace(staging, dest)
+                    staging_moved = True
+                    created = True
+                    if self._fsync:
+                        _fsync_dir(dest.parent)
         finally:
-            staging.unlink(missing_ok=True)
+            if not staging_moved:
+                staging.unlink(missing_ok=True)
 
         return BlobMeta(
             sha256=digest,
@@ -159,7 +218,8 @@ class ContentAddressedBlobStore:
         """Read bytes for ``digest``, failing closed on SHA-256 mismatch when ``verify=True``."""
         sha = _validate_sha256(digest)
         target = self.path_for(sha)
-        if not target.is_file():
+        mode = _lstat_mode(target)
+        if mode is None or not stat.S_ISREG(mode):
             raise FileNotFoundError(f"blob not found: {sha}")
         data = target.read_bytes()
         if verify:
@@ -176,11 +236,19 @@ class ContentAddressedBlobStore:
         if not self._objects_dir.is_dir():
             return digests
         for shard in sorted(self._objects_dir.iterdir()):
-            if not shard.is_dir() or len(shard.name) != 2:
+            shard_mode = _lstat_mode(shard)
+            if shard_mode is None or not stat.S_ISDIR(shard_mode) or len(shard.name) != 2:
                 continue
             for entry in sorted(shard.iterdir()):
-                if entry.is_file() and _SHA256_RE.match(entry.name):
+                entry_mode = _lstat_mode(entry)
+                if (
+                    entry_mode is not None
+                    and stat.S_ISREG(entry_mode)
+                    and _SHA256_RE.fullmatch(entry.name)
+                    and entry.name[:2] == shard.name
+                ):
                     digests.append(entry.name)
+        digests.sort()
         return digests
 
     def verify_all(self) -> list[str]:

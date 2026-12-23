@@ -92,42 +92,90 @@ impl Redactor {
     }
 }
 
-fn redact_pem_blocks(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("-----BEGIN ") {
-        out.push_str(&rest[..start]);
-        let after_begin = &rest[start..];
-        if let Some(header_end) = after_begin.find("PRIVATE KEY-----") {
-            let after_header = &after_begin[header_end + "PRIVATE KEY-----".len()..];
-            if let Some(end_marker) = after_header.find("-----END ") {
-                let tail = &after_header[end_marker..];
-                if let Some(footer_end) = tail.find("PRIVATE KEY-----") {
-                    out.push_str("[REDACTED:PRIVATE_KEY]");
-                    rest = &tail[footer_end + "PRIVATE KEY-----".len()..];
-                    continue;
-                }
-            }
-        }
-        out.push_str("-----BEGIN ");
-        rest = &after_begin["-----BEGIN ".len()..];
+const PEM_BEGIN: &str = "-----BEGIN ";
+const PEM_END: &str = "-----END ";
+const PEM_KEY_SUFFIX: &str = "PRIVATE KEY";
+const PEM_TRAILER: &str = "-----";
+
+fn is_pem_label_byte(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' '
+}
+
+fn match_pem_marker_end(input: &str, start: usize, prefix: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let label_start = start + prefix.len();
+    let mut j = label_start;
+    while j < bytes.len() && is_pem_label_byte(bytes[j]) {
+        j += 1;
     }
-    out.push_str(rest);
+    let label = &input[label_start..j];
+    if label.ends_with(PEM_KEY_SUFFIX) && input[j..].starts_with(PEM_TRAILER) {
+        Some(j + PEM_TRAILER.len())
+    } else {
+        None
+    }
+}
+
+fn find_next_pem_footer_end(input: &str, mut search: usize) -> Option<usize> {
+    while let Some(rel) = input[search..].find(PEM_END) {
+        let end_idx = search + rel;
+        if let Some(footer_end) = match_pem_marker_end(input, end_idx, PEM_END) {
+            return Some(footer_end);
+        }
+        search = end_idx + PEM_END.len();
+    }
+    None
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    if !input.contains(PEM_BEGIN) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while let Some(rel) = input[pos..].find(PEM_BEGIN) {
+        let begin_idx = pos + rel;
+        let Some(header_end) = match_pem_marker_end(input, begin_idx, PEM_BEGIN) else {
+            let advance = begin_idx + PEM_BEGIN.len();
+            out.push_str(&input[pos..advance]);
+            pos = advance;
+            continue;
+        };
+        let Some(footer_end) = find_next_pem_footer_end(input, header_end) else {
+            // No closing PRIVATE KEY footer exists anywhere in the remaining text.
+            out.push_str(&input[pos..]);
+            return out;
+        };
+        out.push_str(&input[pos..begin_idx]);
+        out.push_str("[REDACTED:PRIVATE_KEY]");
+        pos = footer_end;
+    }
+    out.push_str(&input[pos..]);
     out
 }
 
-fn is_token_char(b: u8) -> bool {
+fn is_bearer_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+fn is_basic_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
 }
 
 fn redact_auth_scheme(input: &str, scheme: &str) -> String {
     let bytes = input.as_bytes();
-    let scheme_len = scheme.len();
+    let scheme_bytes = scheme.as_bytes();
+    let scheme_len = scheme_bytes.len();
+    let is_token = if scheme.eq_ignore_ascii_case("Basic") {
+        is_basic_token_char
+    } else {
+        is_bearer_token_char
+    };
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
         if i + scheme_len < bytes.len()
-            && input[i..i + scheme_len].eq_ignore_ascii_case(scheme)
+            && bytes[i..i + scheme_len].eq_ignore_ascii_case(scheme_bytes)
             && bytes[i + scheme_len].is_ascii_whitespace()
         {
             let mut j = i + scheme_len;
@@ -135,7 +183,7 @@ fn redact_auth_scheme(input: &str, scheme: &str) -> String {
                 j += 1;
             }
             let tok_start = j;
-            while j < bytes.len() && is_token_char(bytes[j]) {
+            while j < bytes.len() && is_token(bytes[j]) {
                 j += 1;
             }
             if j - tok_start >= 8 {
@@ -165,7 +213,7 @@ fn redact_url_userinfo(input: &str) -> String {
         out.push_str(&after[..scheme_end]);
         let body = &after[scheme_end..];
         let authority_end = body
-            .find(|c: char| c == '/' || c.is_whitespace())
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
             .unwrap_or(body.len());
         let authority = &body[..authority_end];
         if let Some(at_pos) = authority.find('@') {
@@ -287,16 +335,19 @@ fn is_sensitive_kv_ident(ident: &str) -> bool {
         "apikey",
         "access_key",
         "access-key",
+        "accesskey",
         "access_token",
         "access-token",
+        "accesstoken",
         "secret_key",
         "secret-key",
+        "secretkey",
         "secret",
         "token",
         "password",
         "passwd",
     ] {
-        if low == suffix || low.ends_with(&format!("_{suffix}")) {
+        if low.ends_with(suffix) {
             return true;
         }
     }
@@ -309,7 +360,7 @@ fn redact_kv_secrets(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let at_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
-        if at_boundary && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        if at_boundary && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
             let mut key_end = i;
             while key_end < bytes.len()
                 && (bytes[key_end].is_ascii_alphanumeric()
@@ -367,6 +418,11 @@ pub fn validate_public_http_url(raw_url: &str, allow_http: bool) -> Result<Strin
             "URL must be non-empty".to_string(),
         ));
     }
+    if cleaned.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(NormaError::GuardrailViolation(format!(
+            "URL contains control characters: {raw_url:?}"
+        )));
+    }
     let Some((scheme_raw, remainder)) = cleaned.split_once("://") else {
         return Err(NormaError::GuardrailViolation(format!(
             "URL is missing scheme: {raw_url:?}"
@@ -380,6 +436,11 @@ pub fn validate_public_http_url(raw_url: &str, allow_http: bool) -> Result<Strin
     }
     let authority_end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
     let authority = &remainder[..authority_end];
+    if authority.chars().any(|c| c.is_whitespace() || c == '\\') {
+        return Err(NormaError::GuardrailViolation(format!(
+            "URL authority contains invalid characters: {raw_url:?}"
+        )));
+    }
     if authority.contains('@') {
         return Err(NormaError::GuardrailViolation(
             "URLs with embedded credentials are not permitted".to_string(),
@@ -391,6 +452,11 @@ pub fn validate_public_http_url(raw_url: &str, allow_http: bool) -> Result<Strin
     if host.is_empty() {
         return Err(NormaError::GuardrailViolation(format!(
             "URL is missing a hostname: {raw_url:?}"
+        )));
+    }
+    if host.contains('%') {
+        return Err(NormaError::GuardrailViolation(format!(
+            "SSRF guard blocked zoned IPv6 host '{host}'"
         )));
     }
     if BLOCKED_HOSTS.contains(&host)
@@ -409,8 +475,28 @@ pub fn validate_public_http_url(raw_url: &str, allow_http: bool) -> Result<Strin
                 "SSRF guard blocked non-public IP '{ip}'"
             )));
         }
+        return Ok(cleaned.to_string());
+    }
+    if let Some(ip) = parse_alternative_ipv4(host)? {
+        if is_non_public_ipv4(ip) {
+            return Err(NormaError::GuardrailViolation(format!(
+                "SSRF guard blocked non-public IP '{ip}'"
+            )));
+        }
     }
     Ok(cleaned.to_string())
+}
+
+fn validate_port_str(port: &str) -> Result<()> {
+    if port.is_empty() {
+        return Ok(());
+    }
+    if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+        return Err(NormaError::GuardrailViolation(format!(
+            "invalid port: {port:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn extract_host(authority: &str) -> Result<&str> {
@@ -420,37 +506,175 @@ fn extract_host(authority: &str) -> Result<&str> {
                 "unterminated IPv6 host literal".to_string(),
             ));
         };
-        Ok(&rest[..end])
-    } else if let Some((host, _port)) = authority.rsplit_once(':') {
-        Ok(host)
-    } else {
-        Ok(authority)
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return Err(NormaError::GuardrailViolation(format!(
+                    "invalid trailing authority after IPv6 literal: {after:?}"
+                )));
+            };
+            validate_port_str(port)?;
+        }
+        if host.contains('%') {
+            return Err(NormaError::GuardrailViolation(format!(
+                "SSRF guard blocked zoned IPv6 host '{host}'"
+            )));
+        }
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err(NormaError::GuardrailViolation(format!(
+                "invalid IPv6 host literal: {host:?}"
+            )));
+        }
+        return Ok(host);
     }
+    if authority.contains('[') || authority.contains(']') {
+        return Err(NormaError::GuardrailViolation(format!(
+            "invalid brackets in authority: {authority:?}"
+        )));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(NormaError::GuardrailViolation(format!(
+                "unbracketed IPv6 host literal: {authority:?}"
+            )));
+        }
+        validate_port_str(port)?;
+        return Ok(host);
+    }
+    Ok(authority)
+}
+
+enum IPv4Part {
+    NonNumeric,
+    Valid(u64),
+    InvalidNumeric,
+}
+
+fn parse_ipv4_part(part: &str) -> IPv4Part {
+    if part.is_empty() {
+        return IPv4Part::NonNumeric;
+    }
+    let low = part.to_ascii_lowercase();
+    if let Some(digits) = low.strip_prefix("0x") {
+        if digits.is_empty() {
+            return IPv4Part::Valid(0);
+        }
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return IPv4Part::NonNumeric;
+        }
+        return u64::from_str_radix(digits, 16)
+            .map(IPv4Part::Valid)
+            .unwrap_or(IPv4Part::InvalidNumeric);
+    }
+    if low.starts_with('0') && low.len() > 1 {
+        if !low.bytes().all(|b| b.is_ascii_digit()) {
+            return IPv4Part::NonNumeric;
+        }
+        if !low.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return IPv4Part::InvalidNumeric;
+        }
+        return u64::from_str_radix(&low, 8)
+            .map(IPv4Part::Valid)
+            .unwrap_or(IPv4Part::InvalidNumeric);
+    }
+    if !low.bytes().all(|b| b.is_ascii_digit()) {
+        return IPv4Part::NonNumeric;
+    }
+    low.parse::<u64>()
+        .map(IPv4Part::Valid)
+        .unwrap_or(IPv4Part::InvalidNumeric)
+}
+
+fn parse_alternative_ipv4(host: &str) -> Result<Option<Ipv4Addr>> {
+    let parts: Vec<&str> = host.split('.').collect();
+    let Some(&last) = parts.last() else {
+        return Ok(None);
+    };
+    if matches!(parse_ipv4_part(last), IPv4Part::NonNumeric) {
+        return Ok(None);
+    }
+    if parts.len() > 4 {
+        return Err(NormaError::GuardrailViolation(format!(
+            "SSRF guard blocked invalid numeric IPv4 host '{host}'"
+        )));
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for part in &parts {
+        match parse_ipv4_part(part) {
+            IPv4Part::Valid(val) => nums.push(val),
+            IPv4Part::NonNumeric | IPv4Part::InvalidNumeric => {
+                return Err(NormaError::GuardrailViolation(format!(
+                    "SSRF guard blocked invalid numeric IPv4 host '{host}'"
+                )));
+            }
+        }
+    }
+    for &val in &nums[..nums.len() - 1] {
+        if val > 255 {
+            return Err(NormaError::GuardrailViolation(format!(
+                "SSRF guard blocked invalid numeric IPv4 host '{host}'"
+            )));
+        }
+    }
+    let max_last: u64 = 1u64 << (8 * (5 - nums.len()));
+    let Some(&last_val) = nums.last() else {
+        return Ok(None);
+    };
+    if last_val >= max_last {
+        return Err(NormaError::GuardrailViolation(format!(
+            "SSRF guard blocked invalid numeric IPv4 host '{host}'"
+        )));
+    }
+    let mut ipv4 = last_val;
+    for (idx, &val) in nums[..nums.len() - 1].iter().enumerate() {
+        ipv4 += val << (8 * (3 - idx));
+    }
+    Ok(Some(Ipv4Addr::from(ipv4 as u32)))
 }
 
 fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_unspecified()
-        || ip.is_documentation()
-        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
-        || o[0] >= 240 // 240.0.0.0/4 reserved
+    let (a, b, c) = (o[0], o[1], o[2]);
+    a == 0
+        || a == 10
+        || (a == 100 && (64..=127).contains(&b))
+        || a == 127
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224
 }
 
 fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_non_public_ipv4(v4);
     }
-    let segs = ip.segments();
-    ip.is_loopback()
-        || ip.is_multicast()
-        || ip.is_unspecified()
-        || (segs[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
-        || (segs[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+    let s = ip.segments();
+    // ::/96 (covers ::/128, ::1/128, and IPv4-compatible ::a.b.c.d)
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return true;
+    }
+    // 64:ff9b::/96 (NAT64 well-known) and 64:ff9b:1::/48 (NAT64 local-use)
+    if s[0] == 0x0064
+        && s[1] == 0xff9b
+        && ((s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) || s[2] == 0x0001)
+    {
+        return true;
+    }
+    // 100::/64 (discard-only) and 2001:db8::/32 (documentation)
+    if (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) || (s[0] == 0x2001 && s[1] == 0x0db8)
+    {
+        return true;
+    }
+    (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+        || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        || (s[0] & 0xff00) == 0xff00 // multicast ff00::/8
 }
 
 fn is_non_public_ip(ip: IpAddr) -> bool {

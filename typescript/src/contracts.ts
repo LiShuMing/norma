@@ -115,6 +115,39 @@ function requireString(obj: Record<string, unknown>, key: string): string {
   return val;
 }
 
+const RFC3339_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+
+function isValidRfc3339(value: string): boolean {
+  const m = RFC3339_RE.exec(value);
+  if (m === null) {
+    return false;
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
+    return false;
+  }
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDays = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  const maxDay = maxDays[month - 1];
+  if (maxDay === undefined || day < 1 || day > maxDay) {
+    return false;
+  }
+  if (m[7] !== undefined) {
+    const offH = Number(m[8]);
+    const offM = Number(m[9]);
+    if (offH > 23 || offM > 59) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function optionalString(obj: Record<string, unknown>, key: string, fallback: string): string {
   const val = obj[key];
   if (val === undefined) {
@@ -122,6 +155,17 @@ function optionalString(obj: Record<string, unknown>, key: string, fallback: str
   }
   if (typeof val !== "string" || val.trim().length === 0) {
     throw new ContractValidationError(`field '${key}' must be a non-empty string`);
+  }
+  return val;
+}
+
+function optionalAnyString(obj: Record<string, unknown>, key: string, fallback: string): string {
+  const val = obj[key];
+  if (val === undefined) {
+    return fallback;
+  }
+  if (typeof val !== "string") {
+    throw new ContractValidationError(`field '${key}' must be a string`);
   }
   return val;
 }
@@ -137,10 +181,26 @@ function optionalNullableString(obj: Record<string, unknown>, key: string): stri
   return val;
 }
 
+function requireDateTime(obj: Record<string, unknown>, key: string): string {
+  const val = requireNonEmptyString(obj, key);
+  if (!isValidRfc3339(val)) {
+    throw new ContractValidationError(`field '${key}' must be a valid RFC 3339 date-time`);
+  }
+  return val;
+}
+
+function optionalNullableDateTime(obj: Record<string, unknown>, key: string): string | null {
+  const val = optionalNullableString(obj, key);
+  if (val !== null && !isValidRfc3339(val)) {
+    throw new ContractValidationError(`field '${key}' must be a valid RFC 3339 date-time`);
+  }
+  return val;
+}
+
 function requireInt(obj: Record<string, unknown>, key: string, min: number, max?: number): number {
   const val = obj[key];
-  if (typeof val !== "number" || !Number.isInteger(val) || val < min) {
-    throw new ContractValidationError(`field '${key}' must be an integer >= ${min}`);
+  if (typeof val !== "number" || !Number.isSafeInteger(val) || val < min) {
+    throw new ContractValidationError(`field '${key}' must be a safe integer >= ${min}`);
   }
   if (max !== undefined && val > max) {
     throw new ContractValidationError(`field '${key}' must be <= ${max}`);
@@ -153,8 +213,8 @@ function optionalInt(obj: Record<string, unknown>, key: string, fallback: number
   if (val === undefined) {
     return fallback;
   }
-  if (typeof val !== "number" || !Number.isInteger(val) || val < min) {
-    throw new ContractValidationError(`field '${key}' must be an integer >= ${min}`);
+  if (typeof val !== "number" || !Number.isSafeInteger(val) || val < min) {
+    throw new ContractValidationError(`field '${key}' must be a safe integer >= ${min}`);
   }
   return val;
 }
@@ -239,11 +299,11 @@ export function parseVectorGeneration(raw: unknown): VectorGeneration {
     model_id: requireNonEmptyString(obj, "model_id"),
     dimension: requireInt(obj, "dimension", 1, MAX_VECTOR_DIMENSION),
     metric,
-    chunker_version: optionalString(obj, "chunker_version", "v1"),
+    chunker_version: optionalAnyString(obj, "chunker_version", "v1"),
     status,
     vector_count: optionalInt(obj, "vector_count", 0, 0),
-    created_at: requireNonEmptyString(obj, "created_at"),
-    activated_at: optionalNullableString(obj, "activated_at"),
+    created_at: requireDateTime(obj, "created_at"),
+    activated_at: optionalNullableDateTime(obj, "activated_at"),
     source_machine_id: optionalString(obj, "source_machine_id", "local"),
   };
 }
@@ -293,8 +353,8 @@ export function parseRecallRecord(raw: unknown): RecallRecord {
     tombstone: optionalBool(obj, "tombstone", false),
     origin: optionalString(obj, "origin", "local"),
     source_machine_id: optionalString(obj, "source_machine_id", "local"),
-    created_at: requireNonEmptyString(obj, "created_at"),
-    updated_at: requireNonEmptyString(obj, "updated_at"),
+    created_at: requireDateTime(obj, "created_at"),
+    updated_at: requireDateTime(obj, "updated_at"),
   };
 }
 
@@ -345,7 +405,7 @@ export function parseUsageRecord(raw: unknown): UsageRecord {
     cache_hit: optionalBool(obj, "cache_hit", false),
     status,
     trace_id: optionalNullableString(obj, "trace_id"),
-    created_at: requireNonEmptyString(obj, "created_at"),
+    created_at: requireDateTime(obj, "created_at"),
   };
 }
 
@@ -376,6 +436,6 @@ export function parseSyncWatermark(raw: unknown): SyncWatermark {
     content_hash: optionalNullableString(obj, "content_hash"),
     rows_synced: optionalInt(obj, "rows_synced", 0, 0),
     metadata: optionalRecord(obj, "metadata"),
-    updated_at: requireNonEmptyString(obj, "updated_at"),
+    updated_at: requireDateTime(obj, "updated_at"),
   };
 }

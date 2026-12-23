@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+import unicodedata
 
 from norma.core.capabilities import Dialect, StorageCapabilities
 from norma.core.types import FullTextDocument, FullTextHit
@@ -14,21 +16,30 @@ _DOCS_TABLE = "__norma_fts_docs"
 _FTS_TABLE = "__norma_fts_index"
 
 _CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
-_TOKEN_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+|[A-Za-z0-9_]+")
+# Preserve CJK runs separately for bigram/unigram tokenization while keeping all other
+# Unicode word scripts (Cyrillic, Greek, Arabic, Hebrew, accented Latin, digits, `_`)
+# intact for FTS5's unicode61 tokenizer.
+_TOKEN_RUN_RE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+"
+    r"|[^\W\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+"
+)
+_SQLITE_IN_CLAUSE_LIMIT = 500
 
 
 def normalize_cjk_for_fts(text: str | None, *, mode: str = "bigram") -> str:
-    """Convert mixed CJK/ASCII text into ``unicode61``-indexable tokens.
+    """Convert mixed CJK/Unicode text into ``unicode61``-indexable tokens.
 
-    - ``bigram`` (default): ASCII runs stay intact (lowercased); CJK runs of length >= 2
-      emit overlapping bigrams (plus single chars for length == 1) so multi-character
-      Chinese/Japanese/Korean phrases match contiguously with accurate BM25 ranking.
+    - ``bigram`` (default): Non-CJK Unicode word runs stay intact (NFC-normalized and
+      lowercased); CJK runs of length >= 2 emit overlapping bigrams (plus single chars
+      for length == 1) so multi-character Chinese/Japanese/Korean phrases match
+      contiguously with accurate BM25 ranking.
     - ``unigram``: emits space-separated single CJK characters.
     """
     if not text:
         return ""
+    normalized = unicodedata.normalize("NFC", text)
     tokens: list[str] = []
-    for match in _TOKEN_RUN_RE.finditer(text):
+    for match in _TOKEN_RUN_RE.finditer(normalized):
         run = match.group(0)
         if _CJK_RUN_RE.fullmatch(run):
             if mode == "unigram" or len(run) == 1:
@@ -46,7 +57,8 @@ def build_guarded_fts_query(raw_query: str, *, mode: str = "bigram") -> str:
     Quotes every emitted token or bigram phrase so punctuation and reserved FTS5 operators
     (``AND``, ``OR``, ``NOT``, ``NEAR``, ``*``, ``:``) can never raise syntax errors.
     """
-    runs = _TOKEN_RUN_RE.findall(raw_query)
+    normalized = unicodedata.normalize("NFC", raw_query)
+    runs = _TOKEN_RUN_RE.findall(normalized)
     if not runs:
         return ""
     parts: list[str] = []
@@ -70,7 +82,12 @@ def build_guarded_fts_query(raw_query: str, *, mode: str = "bigram") -> str:
 
 
 def _indexed_content_hash(doc: FullTextDocument) -> str:
-    payload = f"{doc.title}\0{doc.collection}\0{doc.body}".encode()
+    """Hash indexed document fields using unambiguous JSON framing (no NUL-byte ambiguity)."""
+    payload = json.dumps(
+        [doc.title, doc.collection, doc.body],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -83,8 +100,10 @@ class SQLiteFullTextBackend:
             detail="SQLite was built without ENABLE_FTS5",
         )
         self._backend = backend
+        self._count_lock = threading.Lock()
         self.fts_mutation_count = 0
-        self._ensure_tables()
+        if not getattr(backend, "read_only", False):
+            self._ensure_tables()
 
     def _ensure_tables(self) -> None:
         with self._backend.transaction() as conn:
@@ -133,30 +152,33 @@ class SQLiteFullTextBackend:
         """
         new_hash = _indexed_content_hash(doc)
         new_meta = json.dumps(doc.metadata, sort_keys=True, ensure_ascii=False)
-        existing = self._backend.query(
-            f"""
-            SELECT content_hash, metadata_json
-            FROM {_DOCS_TABLE}
-            WHERE namespace = ? AND doc_id = ?
-            """,
-            (doc.namespace, doc.doc_id),
-        )
-        if existing:
-            row = existing[0]
-            if str(row["content_hash"]) == new_hash:
-                if str(row["metadata_json"]) != new_meta:
-                    with self._backend.transaction() as conn:
-                        conn.execute(
-                            f"""
-                            UPDATE {_DOCS_TABLE}
-                            SET metadata_json = ?
-                            WHERE namespace = ? AND doc_id = ?
-                            """,
-                            (new_meta, doc.namespace, doc.doc_id),
-                        )
-                return False
+        norm_title = normalize_cjk_for_fts(doc.title)
+        norm_body = normalize_cjk_for_fts(doc.body)
 
         with self._backend.transaction() as conn:
+            row = conn.execute(
+                f"""
+                SELECT content_hash, metadata_json
+                FROM {_DOCS_TABLE}
+                WHERE namespace = ? AND doc_id = ?
+                """,
+                (doc.namespace, doc.doc_id),
+            ).fetchone()
+            if row is not None and str(row["content_hash"]) == new_hash:
+                if str(row["metadata_json"]) != new_meta:
+                    cur = conn.execute(
+                        f"""
+                        UPDATE {_DOCS_TABLE}
+                        SET metadata_json = ?
+                        WHERE namespace = ? AND doc_id = ? AND content_hash = ?
+                        """,
+                        (new_meta, doc.namespace, doc.doc_id, new_hash),
+                    )
+                    if cur.rowcount == 1:
+                        return False
+                else:
+                    return False
+
             conn.execute(
                 f"""
                 INSERT INTO {_DOCS_TABLE}(
@@ -192,11 +214,12 @@ class SQLiteFullTextBackend:
                     doc.namespace,
                     doc.doc_id,
                     doc.collection,
-                    normalize_cjk_for_fts(doc.title),
-                    normalize_cjk_for_fts(doc.body),
+                    norm_title,
+                    norm_body,
                 ),
             )
-        self.fts_mutation_count += 1
+        with self._count_lock:
+            self.fts_mutation_count += 1
         return True
 
     def delete_document(self, doc_id: str, *, namespace: str = "default") -> bool:
@@ -211,7 +234,8 @@ class SQLiteFullTextBackend:
                 f"DELETE FROM {_FTS_TABLE} WHERE namespace = ? AND doc_id = ?",
                 (namespace, doc_id),
             )
-        self.fts_mutation_count += 1
+        with self._count_lock:
+            self.fts_mutation_count += 1
         return True
 
     def search(
@@ -221,8 +245,11 @@ class SQLiteFullTextBackend:
         namespace: str = "default",
         collection: str | None = None,
         limit: int = 10,
+        filter_ids: set[str] | None = None,
     ) -> list[FullTextHit]:
         if limit <= 0:
+            return []
+        if filter_ids is not None and not filter_ids:
             return []
         match_expr = build_guarded_fts_query(query)
         if not match_expr:
@@ -232,6 +259,16 @@ class SQLiteFullTextBackend:
         if collection is not None:
             collection_clause = "AND f.collection = ?"
             params.append(collection)
+        filter_clause = ""
+        if filter_ids is not None:
+            sorted_ids = sorted(filter_ids)
+            if len(sorted_ids) <= _SQLITE_IN_CLAUSE_LIMIT:
+                placeholders = ",".join("?" for _ in sorted_ids)
+                filter_clause = f"AND f.doc_id IN ({placeholders})"
+                params.extend(sorted_ids)
+            else:
+                filter_clause = "AND f.doc_id IN (SELECT value FROM json_each(?))"
+                params.append(json.dumps(sorted_ids, ensure_ascii=False))
         params.append(limit)
         rows = self._backend.query(
             f"""
@@ -247,6 +284,7 @@ class SQLiteFullTextBackend:
             WHERE {_FTS_TABLE} MATCH ?
               AND f.namespace = ?
               {collection_clause}
+              {filter_clause}
             ORDER BY rank_score DESC, f.doc_id ASC
             LIMIT ?
             """,
