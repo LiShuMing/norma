@@ -1,0 +1,5 @@
+# Norma pnpm workspace supply-chain baseline.
+# Enforce a 72-hour (4320-minute) release cooldown and explicit build-script allowlist.
+minimumReleaseAge: 4320
+ignoreScripts: true
+allowBuilds: {}

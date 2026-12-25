@@ -40,10 +40,17 @@ public-content/credential safety rules).
    python3 <NORMA>/tools/norma_cli.py sync \
      --target <TARGET_REPO> --langs python,go --init-governance --write-stamp --json
    ```
-3. **Apply templates** once the plan matches intent (never overwrites existing `RULES.md` or `AGENTS.md`):
+3. **Apply templates & managed Agent spec** once the plan matches intent (updates only the Norma managed block inside `AGENTS.md`, never overwrites repo-specific rules or existing `RULES.md`):
    ```bash
    python3 <NORMA>/tools/norma_cli.py sync \
-     --target <TARGET_REPO> --langs python,go --init-governance --write-stamp --apply
+     --target <TARGET_REPO> --langs python,go \
+     --profiles core,testing,supply-chain-ci --docs-lang en \
+     --init-governance --init-supply-chain --sync-agent-spec --write-stamp --apply
+   ```
+4. **Optionally wire Norma CI reusable workflow** into `<TARGET_REPO>/.github/workflows/ci.yml`:
+   ```yaml
+   norma-standards:
+     uses: LiShuMing/norma/.github/workflows/norma-audit.yml@v<NORMA_VERSION>
    ```
 4. **Add Norma library dependency** using the version-pinned snippet:
    ```bash

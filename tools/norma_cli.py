@@ -17,6 +17,8 @@ import argparse
 import json
 import subprocess
 import sys
+import tomllib
+from dataclasses import asdict
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -24,6 +26,7 @@ ROOT = TOOLS_DIR.parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import agent_spec  # noqa: E402
 import check_formatting  # noqa: E402
 import check_repo_hygiene  # noqa: E402
 import check_standards  # noqa: E402
@@ -54,6 +57,10 @@ def build_manifest(root: Path = ROOT) -> dict[str, object]:
     contracts = sorted(p.name for p in (root / "contracts").glob("*-v*.schema.json"))
     fixtures = sorted(p.name for p in (root / "contracts" / "fixtures").glob("*.json"))
     templates = sorted(p.name for p in (root / "standards" / "templates").iterdir() if p.is_file())
+    specs_dir = root / "standards" / "agent-specs"
+    agent_specs = (
+        sorted(p.name for p in specs_dir.glob("*.md") if p.is_file()) if specs_dir.is_dir() else []
+    )
 
     return {
         "schema_version": 1,
@@ -102,6 +109,9 @@ def build_manifest(root: Path = ROOT) -> dict[str, object]:
         "contracts": contracts,
         "fixtures": fixtures,
         "templates": templates,
+        "agent_profiles": list(agent_spec.KNOWN_PROFILES),
+        "agent_specs": agent_specs,
+        "reusable_workflow": f"LiShuMing/norma/.github/workflows/norma-audit.yml@v{version}",
         "commands": {
             "manifest": "python3 tools/norma_cli.py manifest --json",
             "doctor": "python3 tools/norma_cli.py doctor --tier primary --strict --json",
@@ -110,8 +120,10 @@ def build_manifest(root: Path = ROOT) -> dict[str, object]:
             "sync_preview": "python3 tools/norma_cli.py sync --target <repo> --langs python,go",
             "sync_apply": (
                 "python3 tools/norma_cli.py sync --target <repo> --langs python,go "
-                "--init-governance --write-stamp --apply"
+                "--init-governance --init-supply-chain --sync-agent-spec --write-stamp --apply"
             ),
+            "fleet_audit": "python3 tools/norma_cli.py fleet audit --config <fleet.toml> --json",
+            "fleet_sync": "python3 tools/norma_cli.py fleet sync --config <fleet.toml> --json",
             "hygiene": "python3 tools/norma_cli.py hygiene --repo <repo> --json",
             "version_check": "python3 tools/norma_cli.py version --check --json",
             "snippet": "python3 tools/norma_cli.py snippet --lang python",
@@ -243,6 +255,148 @@ def _run_hygiene(argv: list[str]) -> int:
     return 0 if ok else 1
 
 
+def _load_fleet_repos(config_path: Path) -> list[Path]:
+    data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    if data.get("schema_version") != 1:
+        raise ValueError("fleet config schema_version must be 1")
+    raw_repos = data.get("repos")
+    if not isinstance(raw_repos, list) or not all(
+        isinstance(r, str) and r.strip() for r in raw_repos
+    ):
+        raise ValueError("fleet config 'repos' must be a list of non-empty paths")
+    return [Path(r).expanduser().resolve() for r in raw_repos]
+
+
+def _run_fleet(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="norma_cli.py fleet")
+    parser.add_argument("action", choices=("audit", "sync"), help="Fleet action")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="Path to local fleet.toml listing target repositories (kept outside Norma)",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply sync changes across fleet repos (sync only; default is dry-run)",
+    )
+    parser.add_argument(
+        "--strict-warnings",
+        action="store_true",
+        help="Fail fleet audit on warnings as well as errors",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    args = parser.parse_args(argv)
+
+    try:
+        repos = _load_fleet_repos(args.config.expanduser().resolve())
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        print(f"fleet: {exc}", file=sys.stderr)
+        return 2
+
+    results: list[dict[str, object]] = []
+    has_failure = False
+
+    for repo in repos:
+        if not repo.is_dir():
+            has_failure = True
+            results.append({"repo": str(repo), "ok": False, "error": "directory not found"})
+            continue
+
+        if args.action == "audit":
+            findings = check_standards.audit_target_repo(repo)
+            errs = [f for f in findings if f.severity == "error"]
+            warns = [f for f in findings if f.severity == "warn"]
+            ok = not errs and not (args.strict_warnings and warns)
+            if not ok:
+                has_failure = True
+            results.append(
+                {
+                    "repo": str(repo),
+                    "ok": ok,
+                    "errors": len(errs),
+                    "warnings": len(warns),
+                    "findings": [asdict(f) for f in findings],
+                }
+            )
+        else:
+            stamp_path = repo / ".norma.toml"
+            stamp: dict[str, object] = {}
+            if stamp_path.is_file():
+                try:
+                    stamp = tomllib.loads(stamp_path.read_text(encoding="utf-8"))
+                except tomllib.TOMLDecodeError as exc:
+                    has_failure = True
+                    results.append({"repo": str(repo), "ok": False, "error": str(exc)})
+                    continue
+            raw_langs = stamp.get("langs")
+            langs = (
+                [str(x) for x in raw_langs]
+                if isinstance(raw_langs, list) and raw_langs
+                else check_standards.detect_languages(repo)
+            )
+            raw_profiles = stamp.get("profiles")
+            profiles = [str(x) for x in raw_profiles] if isinstance(raw_profiles, list) else None
+            agent_cfg = stamp.get("agent")
+            managed = (
+                bool(agent_cfg.get("managed_agents_md", False))
+                if isinstance(agent_cfg, dict)
+                else False
+            )
+            docs_lang = (
+                str(agent_cfg.get("docs_lang", "en")) if isinstance(agent_cfg, dict) else "en"
+            )
+            raw_paths = stamp.get("paths")
+            lang_paths = (
+                {str(k): str(v) for k, v in raw_paths.items()}
+                if isinstance(raw_paths, dict) and raw_paths
+                else None
+            )
+            try:
+                actions = sync_standards.plan_and_sync(
+                    repo,
+                    langs,
+                    sync_agent_spec=managed,
+                    profiles=profiles,
+                    docs_lang=docs_lang,
+                    write_stamp=stamp_path.is_file(),
+                    lang_paths=lang_paths,
+                    apply=args.apply,
+                )
+            except (ValueError, FileNotFoundError, OSError) as exc:
+                has_failure = True
+                results.append({"repo": str(repo), "ok": False, "error": str(exc)})
+            else:
+                results.append(
+                    {
+                        "repo": str(repo),
+                        "ok": True,
+                        "dry_run": not args.apply,
+                        "actions": [asdict(a) for a in actions],
+                    }
+                )
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "action": args.action,
+                    "ok": not has_failure,
+                    "repos": results,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+    else:
+        for item in results:
+            status = "OK" if item.get("ok") else "FAIL"
+            print(f"[{status}] {item['repo']}")
+    return 1 if has_failure else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="norma_cli.py",
@@ -268,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         ("doctor", "Audit host multi-language toolchains"),
         ("audit", "Audit Norma itself or any --target repository"),
         ("sync", "Dry-run-first template sync into --target repository"),
+        ("fleet", "Audit or sync multiple repositories from a local fleet.toml"),
         ("hygiene", "Run combined Git formatting and secret/hygiene checks"),
         ("version", "Check or bump lockstep SemVer across all languages"),
     ):
@@ -300,6 +455,8 @@ def main(argv: list[str] | None = None) -> int:
         return check_standards.main(remainder)
     if cmd == "sync":
         return sync_standards.main(remainder)
+    if cmd == "fleet":
+        return _run_fleet(remainder)
     if cmd == "hygiene":
         return _run_hygiene(remainder)
     if cmd == "version":

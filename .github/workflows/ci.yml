@@ -6,17 +6,71 @@ on:
     tags: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  standards-and-hygiene:
+  changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.scope.outputs.python }}
+      go: ${{ steps.scope.outputs.go }}
+      rust: ${{ steps.scope.outputs.rust }}
+      typescript: ${{ steps.scope.outputs.typescript }}
+      postgres: ${{ steps.scope.outputs.postgres }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        name: Determine changed scopes (fail-closed on main, tags, or shared contracts/CI)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "typescript=true" >> "$GITHUB_OUTPUT"
+            echo "postgres=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")"
+          if [ -z "$CHANGED" ] || echo "$CHANGED" | grep -qE '^(\.github/workflows/|contracts/|VERSION$|standards/versions\.toml$)'; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "typescript=true" >> "$GITHUB_OUTPUT"
+            echo "postgres=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          has_match() {
+            echo "$CHANGED" | grep -qE "$1" && echo "true" || echo "false"
+          }
+          echo "python=$(has_match '^(src/|tests/|tools/|standards/|pyproject\.toml$)')" >> "$GITHUB_OUTPUT"
+          echo "go=$(has_match '^go/')" >> "$GITHUB_OUTPUT"
+          echo "rust=$(has_match '^(rust/|rustfmt\.toml$)')" >> "$GITHUB_OUTPUT"
+          echo "typescript=$(has_match '^typescript/')" >> "$GITHUB_OUTPUT"
+          echo "postgres=$(has_match '^(src/norma/storage/(postgres|sync)|src/norma/retrieval/pg\.py|tests/test_postgres|tests/tck/test_postgres|pyproject\.toml$)')" >> "$GITHUB_OUTPUT"
+
+  standards-and-hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Audit standards, lockstep versions, templates, and SDK manifests
+      - name: Audit standards, lockstep versions, templates, supply chain, and CI hygiene
         run: |
           python3 tools/norma_cli.py audit
           python3 tools/norma_cli.py version --check
@@ -36,13 +90,18 @@ jobs:
           python3 tools/check_repo_hygiene.py --base "$BASE" --head "$HEAD"
 
   python-check:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -58,9 +117,14 @@ jobs:
         run: pytest -v
 
   go-check:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go/go.mod
@@ -71,13 +135,18 @@ jobs:
           go -C go test -race -count=1 ./...
       - uses: golangci/golangci-lint-action@v7
         with:
-          version: latest
+          version: v2.1
           working-directory: go
 
   rust-check:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -85,19 +154,27 @@ jobs:
         run: make -C rust check
 
   typescript-check:
+    needs: changes
+    if: needs.changes.outputs.typescript == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Install TypeScript compiler
-        run: npm install -g typescript
+      - name: Install pinned TypeScript compiler without lifecycle scripts
+        run: npm install -g typescript@5.9.3 --ignore-scripts --no-audit --no-fund
       - name: TypeScript strict typecheck and native Node tests
         run: make -C typescript check
 
   postgres-pgvector-tck:
+    needs: changes
+    if: needs.changes.outputs.postgres == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: pgvector/pgvector:pg17
@@ -114,6 +191,8 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"

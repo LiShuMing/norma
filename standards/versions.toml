@@ -20,6 +20,14 @@ line_length = 100
 line_ending = "lf"
 charset = "utf-8"
 
+[dependency_policy]
+# Supply-chain baseline for repositories that declare external dependencies.
+min_release_age_hours = 72
+require_ignore_scripts = true
+forbid_ephemeral_exec = true
+max_exception_days = 180
+exceptions_file = "dependency-security-exceptions.json"
+
 [versions]
 # Primary engineering languages
 python = "3.13"

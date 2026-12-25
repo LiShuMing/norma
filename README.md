@@ -24,12 +24,17 @@ norma/
 ├── Makefile                # 一键多语言 manifest / doctor / standards / version-check / lint / test / check
 ├── standards/
 │   ├── versions.toml       # 权威语言与工具链版本钉扎（Single Source of Truth）
-│   └── templates/          # 可复用标准配置（含 AGENTS.template.md / RULES.template.md）
+│   ├── agent-specs/        # 模块化 Agent 编程规范画像（core / testing / supply-chain-ci / persistence-sqlite / memory-governance）
+│   └── templates/          # 可复用标准配置（含 AGENTS.template.md / RULES.template.md / .npmrc / cargo-deny.toml）
 ├── tools/                  # 零依赖 Python 3.11+ 标准库统一 Agent CLI 与子工具
-│   ├── norma_cli.py        # 统一单入口（manifest / doctor / audit / sync / hygiene / version / snippet，全 --json）
+│   ├── norma_cli.py        # 统一单入口（manifest / doctor / audit / sync / fleet / hygiene / version / snippet，全 --json）
+│   ├── agent_spec.py       # AGENTS.md Managed Block 托管块渲染、无损更新与防篡改/漂移校验
 │   ├── release.py          # 四语言锁步版本校验与 dry-run-first 版本升级工具
 │   ├── check_toolchains.py # 多语言工具链体检
 │   ├── check_standards.py  # 本仓不变量自检与下游 9 语言 + .norma.toml 规范审计
+│   ├── check_dependencies.py # 离线依赖供应链基线与漏洞豁免账本校验（禁脚本/冷却期/无裸 npx/锁一致）
+│   ├── check_ci.py         # 离线 GitHub Actions CI 卫生审计（最小权限/超时/防漂移/凭证不落盘）
+│   ├── ratchet.py          # 零依赖单调技术债棘轮引擎（entry/count 基线校验与 --prune 收窄）
 │   ├── sync_standards.py   # 默认 --dry-run 的安全配置模板同步与 .norma.toml 落盘
 │   ├── check_formatting.py # Git 对象级文本格式检查（跳过 R100 纯移动）
 │   └── check_repo_hygiene.py # Git 对象级密钥/敏感文件名/大文件/跨平台路径护栏

@@ -1,0 +1,16 @@
+# Norma Rust supply-chain baseline for `cargo deny check`.
+# Keep `[advisories].ignore` empty; time-bound exemptions belong in
+# `dependency-security-exceptions.json` with owner, rationale, and expiry date.
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

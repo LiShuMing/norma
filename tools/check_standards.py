@@ -48,11 +48,15 @@ REQUIRED_VERSION_KEYS = (
 
 EXPECTED_TEMPLATES = (
     ".editorconfig",
+    ".npmrc",
     "ruff.toml",
     "rustfmt.toml",
     "cargo-lints.toml",
+    "cargo-deny.toml",
     "golangci.yml",
     "tsconfig.base.json",
+    "pnpm-workspace.template.yaml",
+    "dependency-security-exceptions.template.json",
     ".clang-format",
     ".clang-tidy",
     "checkstyle.xml",
@@ -93,6 +97,30 @@ def load_versions(path: Path = VERSIONS_PATH) -> dict[str, object]:
     """Load the canonical ``standards/versions.toml`` manifest."""
     with path.open("rb") as fh:
         return tomllib.load(fh)
+
+
+def _import_sibling_tool(root: Path, module_name: str) -> object:
+    """Import a sibling module under ``<root>/tools`` without leaking ``sys.path`` edits."""
+    tools_dir = str(root / "tools")
+    added = False
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+        added = True
+    try:
+        return __import__(module_name)
+    finally:
+        if added and tools_dir in sys.path:
+            sys.path.remove(tools_dir)
+
+
+def _as_findings(items: list[object]) -> list[Finding]:
+    result: list[Finding] = []
+    for item in items:
+        severity = getattr(item, "severity", "error")
+        scope = getattr(item, "scope", "dependencies")
+        message = getattr(item, "message", str(item))
+        result.append(Finding(str(severity), str(scope), str(message)))
+    return result
 
 
 def audit_self(root: Path = ROOT) -> list[Finding]:
@@ -193,6 +221,21 @@ def audit_self(root: Path = ROOT) -> list[Finding]:
             Finding("error", "contracts", "missing contracts/fixtures/primitives-v1.json")
         )
 
+    # Validate [dependency_policy] baseline presence.
+    dep_policy_raw = manifest.get("dependency_policy")
+    if not isinstance(dep_policy_raw, dict):
+        findings.append(Finding("error", "versions.toml", "missing [dependency_policy] table"))
+    else:
+        min_age = dep_policy_raw.get("min_release_age_hours")
+        if not isinstance(min_age, int) or isinstance(min_age, bool) or min_age < 24:
+            findings.append(
+                Finding(
+                    "error",
+                    "versions.toml",
+                    "dependency_policy.min_release_age_hours must be an integer >= 24",
+                )
+            )
+
     # Enforce per-language quality invariants on Norma's own source trees.
     findings.extend(audit_python(root, versions))
     findings.extend(_audit_python_module_docstrings(root))
@@ -201,6 +244,46 @@ def audit_self(root: Path = ROOT) -> list[Finding]:
     findings.extend(_audit_rust_unsafe_safety_comments(root / "rust"))
     findings.extend(audit_typescript(root / "typescript", versions))
     findings.extend(_audit_typescript_hygiene(root / "typescript"))
+
+    dep_mod = _import_sibling_tool(root, "check_dependencies")
+    dep_policy = dep_mod.load_dependency_policy(manifest)  # type: ignore[attr-defined]
+    findings.extend(_as_findings(dep_mod.audit_makefile_ephemeral_exec(root, dep_policy)))  # type: ignore[attr-defined]
+    findings.extend(_as_findings(dep_mod.audit_dependency_exceptions(root, dep_policy)))  # type: ignore[attr-defined]
+    findings.extend(_as_findings(dep_mod.audit_python_dependencies(root)))  # type: ignore[attr-defined]
+    findings.extend(_as_findings(dep_mod.audit_go_dependencies(root / "go")))  # type: ignore[attr-defined]
+    findings.extend(
+        _as_findings(dep_mod.audit_rust_dependencies(root / "rust", repo_root=root))  # type: ignore[attr-defined]
+    )
+    findings.extend(
+        _as_findings(
+            dep_mod.audit_node_dependencies(  # type: ignore[attr-defined]
+                root / "typescript", versions, dep_policy, repo_root=root
+            )
+        )
+    )
+    ci_mod = _import_sibling_tool(root, "check_ci")
+    findings.extend(_as_findings(ci_mod.audit_ci_workflows(root)))  # type: ignore[attr-defined]
+
+    spec_mod = _import_sibling_tool(root, "agent_spec")
+    specs_dir = root / "standards" / "agent-specs"
+    for profile in spec_mod.KNOWN_PROFILES:  # type: ignore[attr-defined]
+        spec_file = specs_dir / f"{profile}.md"
+        if not spec_file.is_file() or not spec_file.read_text(encoding="utf-8").strip():
+            findings.append(
+                Finding(
+                    "error",
+                    "agent-spec",
+                    f"missing or empty modular agent spec standards/agent-specs/{profile}.md",
+                )
+            )
+    if not (root / ".github" / "workflows" / "norma-audit.yml").is_file():
+        findings.append(
+            Finding(
+                "error",
+                "ci",
+                "missing reusable workflow .github/workflows/norma-audit.yml",
+            )
+        )
     return findings
 
 
@@ -295,6 +378,41 @@ def _validate_template(tpl: Path, findings: list[Finding]) -> None:
         if clippy.get("undocumented_unsafe_blocks") != "warn" or clippy.get("dbg_macro") != "warn":
             findings.append(
                 Finding("error", "templates", "cargo-lints.toml missing required clippy lints")
+            )
+    elif name == "cargo-deny.toml":
+        data = tomllib.loads(text)
+        advisories = data.get("advisories", {})
+        bans = data.get("bans", {})
+        if not isinstance(advisories, dict) or advisories.get("ignore") != []:
+            findings.append(
+                Finding("error", "templates", "cargo-deny.toml must set [advisories] ignore = []")
+            )
+        if not isinstance(bans, dict) or bans.get("wildcards") != "deny":
+            findings.append(
+                Finding("error", "templates", "cargo-deny.toml must set [bans] wildcards = 'deny'")
+            )
+    elif name == ".npmrc":
+        if "ignore-scripts=true" not in text:
+            findings.append(Finding("error", "templates", ".npmrc must set ignore-scripts=true"))
+    elif name == "pnpm-workspace.template.yaml":
+        if "minimumReleaseAge:" not in text or "ignoreScripts: true" not in text:
+            findings.append(
+                Finding(
+                    "error",
+                    "templates",
+                    "pnpm-workspace.template.yaml must set minimumReleaseAge and ignoreScripts",
+                )
+            )
+    elif name == "dependency-security-exceptions.template.json":
+        cfg = json.loads(text)
+        if cfg.get("schema_version") != 1 or cfg.get("exceptions") != []:
+            findings.append(
+                Finding(
+                    "error",
+                    "templates",
+                    "dependency-security-exceptions.template.json must declare schema_version=1 "
+                    "and empty exceptions array",
+                )
             )
     elif name == "golangci.yml":
         if 'version: "2"' not in text or "govet" not in text:
@@ -642,6 +760,15 @@ def audit_target_repo(
     # Inspect optional downstream `.norma.toml` stamp for language list, custom subpaths, and drift.
     stamp_langs: list[str] = []
     stamp_paths: dict[str, Path] = {}
+    stamp_profiles: list[str] | None = None
+    managed_agents_md = False
+    docs_lang = "en"
+    exceptions_relpath: str | None = None
+    norma_table = manifest.get("norma", {})
+    current_ver = (
+        str(norma_table.get("version", "")).strip() if isinstance(norma_table, dict) else ""
+    )
+    spec_mod = _import_sibling_tool(ROOT, "agent_spec")
     stamp_path = target / ".norma.toml"
     aliases = {"ts": "typescript", "py": "python", "c++": "cpp", "sh": "shell"}
     if stamp_path.is_file():
@@ -655,6 +782,43 @@ def audit_target_repo(
             raw_stamp_langs = stamp.get("langs", [])
             if isinstance(raw_stamp_langs, list):
                 stamp_langs = [str(item) for item in raw_stamp_langs]
+            raw_profiles = stamp.get("profiles")
+            if raw_profiles is not None:
+                if not isinstance(raw_profiles, list):
+                    findings.append(
+                        Finding("error", "stamp", ".norma.toml `profiles` must be a string list")
+                    )
+                else:
+                    try:
+                        stamp_profiles = spec_mod.normalize_profiles(  # type: ignore[attr-defined]
+                            [str(p) for p in raw_profiles]
+                        )
+                    except ValueError as exc:
+                        findings.append(Finding("error", "stamp", f".norma.toml {exc}"))
+            raw_agent_cfg = stamp.get("agent", {})
+            if isinstance(raw_agent_cfg, dict):
+                if isinstance(raw_agent_cfg.get("managed_agents_md"), bool):
+                    managed_agents_md = raw_agent_cfg["managed_agents_md"]
+                raw_lang = raw_agent_cfg.get("docs_lang")
+                if raw_lang is not None:
+                    cand_lang = str(raw_lang).strip().lower()
+                    if cand_lang in spec_mod.SUPPORTED_DOCS_LANGS:  # type: ignore[attr-defined]
+                        docs_lang = cand_lang
+                    else:
+                        findings.append(
+                            Finding(
+                                "error",
+                                "stamp",
+                                f".norma.toml [agent].docs_lang={raw_lang!r} must be 'en' or 'zh'",
+                            )
+                        )
+            raw_deps_cfg = stamp.get("dependencies", {})
+            if isinstance(raw_deps_cfg, dict) and isinstance(
+                raw_deps_cfg.get("exceptions_file"), str
+            ):
+                exc_candidate = raw_deps_cfg["exceptions_file"].strip()
+                if exc_candidate:
+                    exceptions_relpath = exc_candidate
             raw_paths = stamp.get("paths", {})
             if isinstance(raw_paths, dict):
                 resolved_root = target.resolve()
@@ -682,10 +846,6 @@ def audit_target_repo(
                             )
                         )
             stamped_ver = str(stamp.get("norma_version", "")).strip()
-            norma_table = manifest.get("norma", {})
-            current_ver = (
-                str(norma_table.get("version", "")).strip() if isinstance(norma_table, dict) else ""
-            )
             if stamped_ver and current_ver and stamped_ver != current_ver:
                 findings.append(
                     Finding(
@@ -696,6 +856,18 @@ def audit_target_repo(
                     )
                 )
 
+    findings.extend(
+        _as_findings(
+            spec_mod.audit_managed_agents_md(  # type: ignore[attr-defined]
+                target,
+                expected_version=current_ver,
+                profiles=stamp_profiles or list(spec_mod.DEFAULT_PROFILES),  # type: ignore[attr-defined]
+                docs_lang=docs_lang,
+                required=managed_agents_md,
+            )
+        )
+    )
+
     if langs is not None:
         raw_langs = langs
     else:
@@ -704,25 +876,51 @@ def audit_target_repo(
         )
     selected = [aliases.get(item.lower(), item.lower()) for item in raw_langs]
 
+    dep_mod = _import_sibling_tool(ROOT, "check_dependencies")
+    dep_policy = dep_mod.load_dependency_policy(manifest)  # type: ignore[attr-defined]
+    findings.extend(_as_findings(dep_mod.audit_makefile_ephemeral_exec(target, dep_policy)))  # type: ignore[attr-defined]
+    findings.extend(
+        _as_findings(
+            dep_mod.audit_dependency_exceptions(  # type: ignore[attr-defined]
+                target, dep_policy, exceptions_relpath=exceptions_relpath
+            )
+        )
+    )
+    ci_mod = _import_sibling_tool(ROOT, "check_ci")
+    findings.extend(_as_findings(ci_mod.audit_ci_workflows(target)))  # type: ignore[attr-defined]
+
     for lang in selected:
         if lang == "python":
-            findings.extend(audit_python(stamp_paths.get("python", target), versions))
+            py_dir = stamp_paths.get("python", target)
+            findings.extend(audit_python(py_dir, versions))
+            findings.extend(_as_findings(dep_mod.audit_python_dependencies(py_dir)))  # type: ignore[attr-defined]
         elif lang == "go":
             go_dir = stamp_paths.get(
                 "go", target if (target / "go.mod").is_file() else target / "go"
             )
             findings.extend(audit_go(go_dir, versions))
+            findings.extend(_as_findings(dep_mod.audit_go_dependencies(go_dir)))  # type: ignore[attr-defined]
         elif lang == "rust":
             rust_dir = stamp_paths.get(
                 "rust", target if (target / "Cargo.toml").is_file() else target / "rust"
             )
             findings.extend(audit_rust(rust_dir, versions))
+            findings.extend(
+                _as_findings(dep_mod.audit_rust_dependencies(rust_dir, repo_root=target))  # type: ignore[attr-defined]
+            )
         elif lang == "typescript":
             ts_dir = stamp_paths.get(
                 "typescript",
                 target if (target / "tsconfig.json").is_file() else target / "typescript",
             )
             findings.extend(audit_typescript(ts_dir, versions))
+            findings.extend(
+                _as_findings(
+                    dep_mod.audit_node_dependencies(  # type: ignore[attr-defined]
+                        ts_dir, versions, dep_policy, repo_root=target
+                    )
+                )
+            )
         elif lang == "cpp":
             findings.extend(audit_cpp(stamp_paths.get("cpp", target)))
         elif lang == "java":
@@ -750,6 +948,11 @@ def main(argv: list[str] | None = None) -> int:
         "--langs",
         default=None,
         help="Comma-separated languages to audit for --target (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--strict-warnings",
+        action="store_true",
+        help="Treat warnings as failures (exit code 1)",
     )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = parser.parse_args(argv)
@@ -794,7 +997,9 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
 
-    return 1 if errors else 0
+    if errors or (args.strict_warnings and warnings):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

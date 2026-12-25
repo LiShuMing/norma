@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from types import ModuleType
 
@@ -266,6 +268,585 @@ class TestStandardsAndTools(unittest.TestCase):
         self.assertEqual(parsed["name"], "norma")
         self.assertEqual(parsed["git_tag"], f"v{manifest['version']}")
         self.assertEqual(parsed["go_tag"], f"go/v{manifest['version']}")
+
+    def test_dependency_supply_chain_node_checks(self) -> None:
+        dep_mod = _load_tool("check_dependencies")
+        check_mod = _load_tool("check_standards")
+        manifest = check_mod.load_versions(REPO_ROOT / "standards" / "versions.toml")
+        versions = manifest["versions"]
+        policy = dep_mod.load_dependency_policy(manifest)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            # Zero-dep package needs no lockfile, .npmrc, or cooldown.
+            (repo / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "zero-dep",
+                        "engines": {"node": ">=22.18.0"},
+                        "scripts": {"check": "npx --no-install tsc --noEmit"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                dep_mod.audit_node_dependencies(repo, versions, policy, repo_root=repo),
+                [],
+            )
+
+            # Insecure package with floating specs, ephemeral exec, pin drift, and unsafe .npmrc.
+            (repo / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "risky-app",
+                        "engines": {"node": ">=22.22.0"},
+                        "packageManager": "npm@10.9.3",
+                        "scripts": {
+                            "lint": "npx eslint .",
+                            "audit": "pnpm dlx some-tool",
+                        },
+                        "dependencies": {
+                            "foo": "*",
+                            "bar": "git+https://github.com/example/bar.git",
+                        },
+                        "devDependencies": {
+                            "@types/node": "20.11.0",
+                            "typescript": "^5.6.0",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo / ".node-version").write_text("20.10.0\n", encoding="utf-8")
+            (repo / ".npmrc").write_text("ignore-scripts=false\n", encoding="utf-8")
+            (repo / "Makefile").write_text(
+                "check:\n\t@echo 'npx is banned'\n\tpnpm dlx demo\n",
+                encoding="utf-8",
+            )
+            bad = dep_mod.audit_node_dependencies(repo, versions, policy, repo_root=repo)
+            bad.extend(dep_mod.audit_makefile_ephemeral_exec(repo, policy))
+            msgs = [f.message for f in bad]
+            self.assertTrue(any("floating range" in m for m in msgs), msgs)
+            self.assertTrue(any("must pin #tag or #sha" in m for m in msgs), msgs)
+            self.assertTrue(any("ephemeral" in m and "scripts.lint" in m for m in msgs), msgs)
+            self.assertTrue(any("Makefile:3" in m for m in msgs), msgs)
+            self.assertFalse(any("Makefile:2" in m for m in msgs), msgs)
+            self.assertTrue(any(".node-version" in m for m in msgs), msgs)
+            self.assertTrue(any("@types/node" in m for m in msgs), msgs)
+            self.assertTrue(any("without a committed lockfile" in m for m in msgs), msgs)
+            self.assertTrue(any("ignore-scripts=false" in m for m in msgs), msgs)
+            self.assertTrue(any("release-age cooldown" in m for m in msgs), msgs)
+            self.assertTrue(any("typescript=" in m for m in msgs), msgs)
+
+            # Drifted package-lock.json root importer fails closed.
+            (repo / "package-lock.json").write_text(
+                json.dumps(
+                    {
+                        "name": "risky-app",
+                        "lockfileVersion": 3,
+                        "packages": {
+                            "": {
+                                "dependencies": {"foo": "1.0.0"},
+                                "devDependencies": {"@types/node": "22.19.19"},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            drift = dep_mod.audit_node_dependencies(repo, versions, policy, repo_root=repo)
+            self.assertTrue(any("package-lock.json drifted" in f.message for f in drift), drift)
+
+        # Clean compliant npm repository passes with zero errors and zero warnings.
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_npm = Path(tmp)
+            (clean_npm / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "clean-npm",
+                        "engines": {"node": ">=22.22.0"},
+                        "packageManager": "npm@10.9.3",
+                        "dependencies": {"zod": "4.6.7"},
+                        "devDependencies": {"@types/node": "22.19.19", "typescript": "5.9.3"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (clean_npm / "package-lock.json").write_text(
+                json.dumps(
+                    {
+                        "name": "clean-npm",
+                        "lockfileVersion": 3,
+                        "packages": {
+                            "": {
+                                "dependencies": {"zod": "4.6.7"},
+                                "devDependencies": {
+                                    "@types/node": "22.19.19",
+                                    "typescript": "5.9.3",
+                                },
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (clean_npm / ".node-version").write_text("22.22.0\n", encoding="utf-8")
+            (clean_npm / ".npmrc").write_text(
+                "ignore-scripts=true\nmin-release-age=3\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                dep_mod.audit_node_dependencies(clean_npm, versions, policy, repo_root=clean_npm),
+                [],
+            )
+
+        # Clean compliant pnpm repository passes with zero findings.
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_pnpm = Path(tmp)
+            (clean_pnpm / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "clean-pnpm",
+                        "engines": {"node": ">=24.0.0"},
+                        "packageManager": "pnpm@10.12.0+sha512.abcd",
+                        "dependencies": {"ws": "^8.22.0"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (clean_pnpm / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            (clean_pnpm / "pnpm-workspace.yaml").write_text(
+                "minimumReleaseAge: 4320\nignoreScripts: true\nallowBuilds: {}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                dep_mod.audit_node_dependencies(clean_pnpm, versions, policy, repo_root=clean_pnpm),
+                [],
+            )
+
+    def test_dependency_supply_chain_python_rust_go_and_sync(self) -> None:
+        dep_mod = _load_tool("check_dependencies")
+        sync_mod = _load_tool("sync_standards")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\nversion = "0.1.0"\n'
+                'dependencies = ["requests", "foo==*", "bar @ git+https://github.com/a/b.git"]\n',
+                encoding="utf-8",
+            )
+            py_findings = dep_mod.audit_python_dependencies(repo)
+            self.assertTrue(any("no version constraint" in f.message for f in py_findings))
+            self.assertTrue(any("wildcard" in f.message for f in py_findings))
+            self.assertTrue(any("must pin @tag or @sha" in f.message for f in py_findings))
+
+            (repo / "Cargo.toml").write_text(
+                '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[dependencies]\nserde = "*"\n'
+                'helper = { git = "https://github.com/example/helper.git" }\n',
+                encoding="utf-8",
+            )
+            rs_findings = dep_mod.audit_rust_dependencies(repo, repo_root=repo)
+            self.assertTrue(any("wildcard" in f.message for f in rs_findings))
+            self.assertTrue(any("must pin rev or tag" in f.message for f in rs_findings))
+            self.assertTrue(any("cargo-deny.toml" in f.message for f in rs_findings))
+
+            (repo / "go.mod").write_text(
+                "module example.com/demo\n\ngo 1.26.2\n\nrequire example.com/dep v1.0.0\n",
+                encoding="utf-8",
+            )
+            go_findings = dep_mod.audit_go_dependencies(repo)
+            self.assertTrue(any("go.sum" in f.message for f in go_findings))
+            (repo / "go.sum").write_text("example.com/dep v1.0.0 h1:abc=\n", encoding="utf-8")
+            self.assertEqual(dep_mod.audit_go_dependencies(repo), [])
+
+            # Sync with --init-supply-chain creates .npmrc and cargo-deny.toml without overwriting.
+            sync_mod.plan_and_sync(
+                repo,
+                ["ts", "rust"],
+                init_supply_chain=True,
+                apply=True,
+            )
+            self.assertTrue((repo / ".npmrc").is_file())
+            self.assertTrue((repo / "cargo-deny.toml").is_file())
+            (repo / ".npmrc").write_text("ignore-scripts=true\n# custom\n", encoding="utf-8")
+            rerun = sync_mod.plan_and_sync(
+                repo,
+                ["ts", "rust"],
+                init_supply_chain=True,
+                apply=True,
+            )
+            npmrc_action = next(a for a in rerun if a.destination == ".npmrc")
+            self.assertEqual(npmrc_action.action, "skip_existing")
+            self.assertIn("# custom", (repo / ".npmrc").read_text(encoding="utf-8"))
+
+    def test_dependency_security_exceptions_ledger_validation(self) -> None:
+        dep_mod = _load_tool("check_dependencies")
+        policy = dep_mod.DependencyPolicy(max_exception_days=180)
+        today = date(2026, 6, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            patches = repo / "patches"
+            patches.mkdir()
+            patch_bytes = b"--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-old\n+new\n"
+            patch_file = patches / "pkg@1.0.0.patch"
+            patch_file.write_bytes(patch_bytes)
+            good_sha = hashlib.sha256(patch_bytes).hexdigest()
+
+            exc_file = repo / "dependency-security-exceptions.json"
+            exc_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "exceptions": [
+                            {
+                                "workspace": ".",
+                                "package": "pkg",
+                                "version": "1.0.0",
+                                "advisory": "GHSA-aaaa-bbbb-cccc",
+                                "owner": "maintainers",
+                                "reason": "Backported regex fix until upstream 1.0.1 release",
+                                "expires": "2026-09-01",
+                                "patch": {"path": "patches/pkg@1.0.0.patch", "sha256": good_sha},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                dep_mod.audit_dependency_exceptions(repo, policy, today=today),
+                [],
+            )
+
+            # Test expired, bad patch hash, path traversal, unknown key, and invalid advisory ID.
+            exc_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "exceptions": [
+                            {
+                                "workspace": ".",
+                                "package": "pkg",
+                                "version": "*",
+                                "advisory": "NOT-AN-ID",
+                                "owner": "maintainers",
+                                "reason": "short",
+                                "expires": "2026-01-01",
+                                "extra_key": True,
+                                "patch": {
+                                    "path": "patches/pkg@1.0.0.patch",
+                                    "sha256": "0" * 64,
+                                },
+                            },
+                            {
+                                "workspace": ".",
+                                "package": "other",
+                                "version": "2.0.0",
+                                "advisory": "CVE-2026-12345",
+                                "owner": "maintainers",
+                                "reason": "Long horizon exception for testing warning threshold",
+                                "expires": "2027-06-01",
+                                "patch": {
+                                    "path": "../outside.patch",
+                                    "sha256": good_sha,
+                                },
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad = dep_mod.audit_dependency_exceptions(repo, policy, today=today)
+            msgs = [f.message for f in bad]
+            self.assertTrue(any("unknown field" in m for m in msgs), msgs)
+            self.assertTrue(any("wildcard" in m for m in msgs), msgs)
+            self.assertTrue(any("not a recognized" in m for m in msgs), msgs)
+            self.assertTrue(any("reason must explain" in m for m in msgs), msgs)
+            self.assertTrue(any("expired exception" in m for m in msgs), msgs)
+            self.assertTrue(any("patch.sha256 mismatch" in m for m in msgs), msgs)
+            self.assertTrue(any("escapes repository root" in m for m in msgs), msgs)
+            self.assertTrue(any("exceeds 180d policy" in m for m in msgs), msgs)
+
+    def test_ci_workflow_hygiene_auditor(self) -> None:
+        ci_mod = _load_tool("check_ci")
+        # Norma's own hardened CI workflow must pass cleanly with zero findings.
+        self.assertEqual(ci_mod.audit_ci_workflows(REPO_ROOT), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            wf_dir = repo / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "bad.yml").write_text(
+                "name: Bad CI\n"
+                "on:\n"
+                "  pull_request:\n"
+                "  pull_request_target:\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@main\n"
+                "        with:\n"
+                "          ref: ${{ github.event.pull_request.head.sha }}\n"
+                "      - uses: golangci/golangci-lint-action@v7\n"
+                "        with:\n"
+                "          version: latest\n"
+                "      - name: Unsafe commands\n"
+                "        run: |\n"
+                "          npm install -g typescript\n"
+                "          npx eslint .\n",
+                encoding="utf-8",
+            )
+            bad = ci_mod.audit_ci_workflows(repo)
+            msgs = [f.message for f in bad]
+            self.assertTrue(any("pull_request_target" in m for m in msgs), msgs)
+            self.assertTrue(any("concurrency" in m for m in msgs), msgs)
+            self.assertTrue(any("permissions" in m for m in msgs), msgs)
+            self.assertTrue(any("timeout-minutes" in m for m in msgs), msgs)
+            self.assertTrue(any("floating action ref" in m for m in msgs), msgs)
+            self.assertTrue(any("version: latest" in m for m in msgs), msgs)
+            self.assertTrue(any("persist-credentials: false" in m for m in msgs), msgs)
+            self.assertTrue(any("--ignore-scripts" in m for m in msgs), msgs)
+            self.assertTrue(any("ephemeral" in m for m in msgs), msgs)
+
+    def test_monotonic_ratchet_entry_and_count_modes(self) -> None:
+        ratchet_mod = _load_tool("ratchet")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry_file = root / "entry-baseline.txt"
+            entry_file.write_text("# Header note\nalpha\nbeta\n", encoding="utf-8")
+
+            # New item fails closed; --prune never adds allowances.
+            reg = ratchet_mod.check_entry_ratchet(entry_file, ["alpha", "gamma"], prune=True)
+            self.assertFalse(reg.ok)
+            self.assertEqual(reg.regressions, ("gamma",))
+            self.assertFalse(reg.pruned)
+            self.assertEqual(entry_file.read_text(encoding="utf-8"), "# Header note\nalpha\nbeta\n")
+
+            # Removing fixed entries prunes cleanly while preserving comments.
+            pruned = ratchet_mod.check_entry_ratchet(entry_file, ["alpha"], prune=True)
+            self.assertTrue(pruned.ok)
+            self.assertTrue(pruned.pruned)
+            self.assertEqual(pruned.stale, ("beta",))
+            self.assertEqual(pruned.remaining_items, 1)
+            self.assertFalse(pruned.can_promote_to_strict)
+            self.assertEqual(entry_file.read_text(encoding="utf-8"), "# Header note\nalpha\n")
+
+            empty = ratchet_mod.check_entry_ratchet(entry_file, [], prune=True)
+            self.assertTrue(empty.ok)
+            self.assertTrue(empty.can_promote_to_strict)
+
+            # Count mode rejects increases and shrinks fixed counts while retaining reasons.
+            count_file = root / "count-baseline.txt"
+            count_file.write_text(
+                "# Sync fs debt\n3 src/a.ts # legacy migration\n2 src/b.ts\n",
+                encoding="utf-8",
+            )
+            grown = ratchet_mod.check_count_ratchet(count_file, {"src/a.ts": 4, "src/b.ts": 2})
+            self.assertFalse(grown.ok)
+            self.assertTrue(any("grew from 3 to 4" in r for r in grown.regressions))
+
+            shrunk = ratchet_mod.check_count_ratchet(
+                count_file,
+                {"src/a.ts": 1, "src/b.ts": 0},
+                prune=True,
+            )
+            self.assertTrue(shrunk.ok)
+            self.assertTrue(shrunk.pruned)
+            self.assertEqual(shrunk.remaining_items, 1)
+            self.assertEqual(
+                count_file.read_text(encoding="utf-8"),
+                "# Sync fs debt\n1 src/a.ts # legacy migration\n",
+            )
+
+    def test_managed_agent_spec_inheritance_tamper_and_drift(self) -> None:
+        check_mod = _load_tool("check_standards")
+        sync_mod = _load_tool("sync_standards")
+        spec_mod = _load_tool("agent_spec")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "RULES.md").write_text("# Rules\n", encoding="utf-8")
+            (repo / ".editorconfig").write_text("# custom tab config\n", encoding="utf-8")
+            (repo / "AGENTS.md").write_text(
+                "# My Engine\n\n## Engine Architecture\nKeep this section verbatim.\n",
+                encoding="utf-8",
+            )
+            (repo / "package.json").write_text(
+                '{"name":"engine","engines":{"node":">=22.18.0"}}\n',
+                encoding="utf-8",
+            )
+            (repo / "tsconfig.json").write_text(
+                '{"compilerOptions":{"strict":true}}\n',
+                encoding="utf-8",
+            )
+
+            # Sync managed block with custom profiles and skipped templates.
+            actions = sync_mod.plan_and_sync(
+                repo,
+                ["typescript"],
+                sync_agent_spec=True,
+                profiles=["core", "testing", "persistence-sqlite"],
+                docs_lang="en",
+                skip_templates=[".editorconfig", "tsconfig.base.json"],
+                write_stamp=True,
+                apply=True,
+            )
+            self.assertTrue(any(a.destination == "AGENTS.md" and a.applied for a in actions))
+            # Skipped .editorconfig must stay untouched.
+            self.assertEqual(
+                (repo / ".editorconfig").read_text(encoding="utf-8"),
+                "# custom tab config\n",
+            )
+            self.assertFalse((repo / "tsconfig.base.json").exists())
+
+            agents_text = (repo / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn(spec_mod.BEGIN_MARKER, agents_text)
+            self.assertIn("SQLite Persistence (`persistence-sqlite`)", agents_text)
+            self.assertIn("## Engine Architecture\nKeep this section verbatim.", agents_text)
+
+            # Clean repo passes full Norma audit with zero findings.
+            self.assertEqual(check_mod.audit_target_repo(repo), [])
+
+            # Re-syncing is strictly idempotent.
+            second = sync_mod.plan_and_sync(
+                repo,
+                ["typescript"],
+                sync_agent_spec=True,
+                profiles=["core", "testing", "persistence-sqlite"],
+                docs_lang="en",
+                write_stamp=True,
+                apply=True,
+            )
+            self.assertTrue(all(a.action == "unchanged" and not a.applied for a in second))
+
+            # Hand-editing inside managed block fails closed with sha256 mismatch.
+            tampered = agents_text.replace("Two-failure", "One-failure").replace(
+                "stop after 2 identical-cause failures",
+                "retry forever",
+            )
+            (repo / "AGENTS.md").write_text(tampered, encoding="utf-8")
+            tamper_findings = check_mod.audit_target_repo(repo)
+            self.assertTrue(
+                any("sha256 mismatch" in f.message for f in tamper_findings),
+                tamper_findings,
+            )
+
+            # Re-sync repairs managed block while preserving repo-specific section.
+            sync_mod.plan_and_sync(
+                repo,
+                ["typescript"],
+                sync_agent_spec=True,
+                profiles=["core", "testing", "persistence-sqlite", "memory-governance"],
+                docs_lang="zh",
+                write_stamp=True,
+                apply=True,
+            )
+            repaired = (repo / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("分层记忆治理契约", repaired)
+            self.assertIn("## Engine Architecture\nKeep this section verbatim.", repaired)
+            self.assertEqual(check_mod.audit_target_repo(repo), [])
+
+    def test_fleet_audit_and_sync_cli(self) -> None:
+        sync_mod = _load_tool("sync_standards")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo_a = base / "repo-a"
+            repo_b = base / "repo-b"
+            repo_a.mkdir()
+            repo_b.mkdir()
+
+            for repo in (repo_a, repo_b):
+                (repo / "package.json").write_text(
+                    '{"name":"demo","engines":{"node":">=22.18.0"}}\n',
+                    encoding="utf-8",
+                )
+                (repo / "tsconfig.json").write_text(
+                    '{"compilerOptions":{"strict":true}}\n',
+                    encoding="utf-8",
+                )
+                sync_mod.plan_and_sync(
+                    repo,
+                    ["typescript"],
+                    init_governance=True,
+                    sync_agent_spec=True,
+                    profiles=["core", "testing"],
+                    write_stamp=True,
+                    apply=True,
+                )
+
+            # Introduce drift in repo_b's managed block.
+            b_agents = (repo_b / "AGENTS.md").read_text(encoding="utf-8")
+            (repo_b / "AGENTS.md").write_text(
+                b_agents.replace("fail closed", "fail open"),
+                encoding="utf-8",
+            )
+
+            fleet_cfg = base / "fleet.toml"
+            fleet_cfg.write_text(
+                f'schema_version = 1\nrepos = ["{repo_a}", "{repo_b}"]\n',
+                encoding="utf-8",
+            )
+
+            # Fleet audit reports repo_a OK and repo_b failing.
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "norma_cli.py"),
+                    "fleet",
+                    "audit",
+                    "--config",
+                    str(fleet_cfg),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            report = json.loads(proc.stdout)
+            self.assertFalse(report["ok"])
+            self.assertTrue(report["repos"][0]["ok"])
+            self.assertFalse(report["repos"][1]["ok"])
+
+            # Fleet sync --apply repairs repo_b using its own .norma.toml settings.
+            sync_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "norma_cli.py"),
+                    "fleet",
+                    "sync",
+                    "--config",
+                    str(fleet_cfg),
+                    "--apply",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(sync_proc.returncode, 0, sync_proc.stderr)
+
+            # Subsequent fleet audit passes cleanly across all repos.
+            recheck = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "norma_cli.py"),
+                    "fleet",
+                    "audit",
+                    "--config",
+                    str(fleet_cfg),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(recheck.returncode, 0, recheck.stdout)
+            self.assertTrue(json.loads(recheck.stdout)["ok"])
 
 
 if __name__ == "__main__":

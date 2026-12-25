@@ -1,0 +1,96 @@
+name: Norma Standards Audit (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      langs:
+        description: Optional comma-separated language override (defaults to .norma.toml / auto-detect)
+        required: false
+        type: string
+        default: ""
+      strict-warnings:
+        description: Fail the workflow on warnings in addition to errors
+        required: false
+        type: boolean
+        default: false
+      run-hygiene:
+        description: Also run Git-object formatting and repository hygiene checks on changed commits
+        required: false
+        type: boolean
+        default: true
+      norma-ref:
+        description: Optional Norma Git ref override (defaults to the ref used in workflow_call)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  norma-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: resolve-norma-ref
+        name: Resolve pinned Norma ref from workflow_call
+        shell: bash
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.norma-ref }}"
+          if [ -z "$REF" ]; then
+            WF_REF="${{ github.workflow_ref }}"
+            REF="${WF_REF##*@}"
+          fi
+          if [ -z "$REF" ]; then
+            REF="main"
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Norma governance toolchain
+        uses: actions/checkout@v4
+        with:
+          repository: LiShuMing/norma
+          ref: ${{ steps.resolve-norma-ref.outputs.ref }}
+          path: .norma-toolchain
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run Norma offline standards, agent-spec, supply-chain, and CI audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARGS=(audit --target "$GITHUB_WORKSPACE")
+          if [ -n "${{ inputs.langs }}" ]; then
+            ARGS+=(--langs "${{ inputs.langs }}")
+          fi
+          if [ "${{ inputs.strict-warnings }}" = "true" ]; then
+            ARGS+=(--strict-warnings)
+          fi
+          python3 .norma-toolchain/tools/norma_cli.py "${ARGS[@]}"
+
+      - name: Run Git-object formatting and secret hygiene checks
+        if: ${{ inputs.run-hygiene }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            BASE="${{ github.event.before }}"
+            HEAD="${{ github.sha }}"
+          else
+            BASE="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+            HEAD="${{ github.sha }}"
+          fi
+          python3 .norma-toolchain/tools/norma_cli.py hygiene --repo "$GITHUB_WORKSPACE" --base "$BASE" --head "$HEAD"

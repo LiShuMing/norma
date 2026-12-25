@@ -52,34 +52,102 @@
 
 ---
 
-## 4. 下游项目接入指南
+## 4. 外部依赖与供应链治理基线
 
-### 4.1 接入开发标准
+核心基础库（如 Norma 的 Go / Rust / TypeScript 核心包）优先通过语言原生标准库做到**零外部依赖**；对确需引入第三方包的下游工程仓库，统一执行以下供应链基线（参数定义于 [standards/versions.toml](standards/versions.toml) `[dependency_policy]`，由 [tools/check_dependencies.py](tools/check_dependencies.py) 与 `norma_cli.py audit` 离线自动核验）：
 
-1. **同步标准配置（默认只读预览 `--dry-run`，确认后加 `--apply`）**：
+1. **禁止默认执行第三方安装脚本（Lifecycle Script Guard）**：
+   - Node/TypeScript 仓库必须通过根 `.npmrc` 启用 `ignore-scripts=true`（见模板 [.npmrc](standards/templates/.npmrc)），或在 `pnpm-workspace.yaml` 中配置 `ignoreScripts: true` / 显式 `allowBuilds` 白名单（见模板 [pnpm-workspace.template.yaml](standards/templates/pnpm-workspace.template.yaml)）；仅在 CLI 参数中传 `--ignore-scripts` 不足以防范人工安装误触发。
+2. **发布冷却期（Release-Age Cooldown ≥ 72h）**：
+   - 有外部依赖的 Node/TS 仓库应配置至少 **72 小时（3 天 / `4320` 分钟）** 的包发布冷却期（pnpm `minimumReleaseAge: 4320`、npm `.npmrc` `min-release-age=3` 或 `.github/dependabot.yml` `cooldown.default-days: 3`），缓解刚发布即被投毒的 0-day 供应链攻击。
+3. **禁止无锁临时远程执行（No Ephemeral Exec）**：
+   - `package.json` `scripts` 与 `Makefile` 中严禁使用未锁定版本的 `npx`、`pnpm dlx`、`yarn dlx`、`bunx`、`uvx`（`npx --no-install` 除外）。重型审计/静态分析工具应锁死在 `devDependencies` 或独立锁文件的隔离工作区中。
+4. **Manifest × Lockfile × 运行时钉扎离线一致**：
+   - 严禁使用 `*` / `latest` 等漂移版本范围、明文 `http://` 依赖或未固定 `#tag`/`#sha`/`@tag`/`rev` 的 Git 依赖。
+   - 声明外部依赖时必须提交对应锁文件（`package-lock.json` / `pnpm-lock.yaml` / `yarn.lock` / `go.sum` / `Cargo.lock`），且 `packageManager`、`.node-version`、`engines.node`、`@types/node` 主版本及 `package-lock.json` 根导入表必须保持一致。
+   - Rust 外部依赖仓库应配置 [cargo-deny.toml](standards/templates/cargo-deny.toml)（保持 `[advisories].ignore = []`、`[bans].wildcards = "deny"`）。
+5. **结构化、带过期时间与补丁校验的漏洞豁免账本**：
+   - 绝不允许无说明、无期限的永久 `ignore`。临时安全豁免统一登记在 `dependency-security-exceptions.json`（或 `config/dependency-security-exceptions.json`，亦可在 `.norma.toml` `[dependencies].exceptions_file` 指定；模板见 [dependency-security-exceptions.template.json](standards/templates/dependency-security-exceptions.template.json)）：
+     - 顶层格式：`{"schema_version": 1, "exceptions": [...]}`；
+     - 每条记录必须包含 `workspace`、`package`、`version`（精确版本）、`advisory`（`GHSA`/`CVE`/`RUSTSEC`/`PYSEC`/`GO`）、`owner`、`reason`（≥ 10 字符）、`expires`（`YYYY-MM-DD`，默认不超过 180 天，过期直接 fail-closed 报错）；
+     - 若附带本地补丁 `patch: {"path": "...", "sha256": "..."}`，审计器强制校验路径不越界且文件字节 SHA-256 精确匹配。
+
+---
+
+## 5. Agent 研发协作、反脆弱测试与 CI 流程基线
+
+面向 AI Coding Agents 并行协作与长期演进的工程仓，统一执行以下研发、测试与 CI 纪律（CI 卫生由 [tools/check_ci.py](tools/check_ci.py) 随 `norma_cli.py audit` 自动离线核验，存量技术债收敛可使用 [tools/ratchet.py](tools/ratchet.py)）：
+
+1. **Agent 增量迭代闭环与失败熔断**：
+   - 迭代期优先只运行变更涉及的定向单测/检查（如 `make check-changed` 或指定单测文件），并限制测试并发 worker 数以保护共享开发机；收尾交接或推送前再运行一次完整全量门禁（`make check`）。
+   - **连续失败 2 次熔断**：同一检查因相同根因连续失败 2 次立即停止盲目重跑，先读完整错误定位根因或向人类汇报。
+   - **注释与禁止全局屏蔽**：注释只解释不变量与 *why*，不复述字面逻辑；严禁新增文件级全局类型/Lint 屏蔽（如 `@ts-nocheck`、`biome-ignore-all`、宽泛 `noqa`）。
+2. **反垃圾 / 反 Flaky 测试红线**：
+   - 每个新增单测必须调用真实入口、使用**硬编码预期**，并在回退修复后**必然失败**。
+   - 严禁以下测试反模式：① 把生产函数复算结果当 oracle 的同义反复测试；② 仅断言 mock 调用次数、静态常量清单或第三方库行为；③ 侵入私有状态或仅因测试需求在生产代码塞入 `*ForTests` 后门；④ 遗留 `.only` 导致静默跳过；⑤ 依赖真实网络、真实 `sleep` 轮询或 wall-clock 耗时做正确性断言（改用可注入时钟、事件等待或确定性操作计数）。
+3. **单调棘轮（Ratchet）收敛存量债务**：
+   - 推行新架构约束或清理存量技术债时，使用 [tools/ratchet.py](tools/ratchet.py) 维护只降不升的基线文件（`entry` 列表或 `count` 计数）：新增违规立刻阻断，修复存量后通过 `--prune` 自动收窄基线，归零后删除基线升级为严格门禁。
+4. **GitHub Actions CI 安全与效率基线**：
+   - **最小权限**：顶层或每个 Job 必须显式声明 `permissions`（默认 `contents: read`），严禁 `pull_request_target` 检出不可信 PR head 代码。
+   - **防卡死与并发取消**：所有 PR/push workflow 配置 `concurrency: cancel-in-progress: true`；**每个 Job 必须显式设置 `timeout-minutes`**（建议 ≤ 60 分钟）。
+   - **凭证不落盘与版本钉扎**：每个 `actions/checkout` 显式设置 `persist-credentials: false`；严禁使用 `@main`/`@master`/`@HEAD` 漂移 Action ref、`version: latest`、未带 `--ignore-scripts` 的全局 `npm install` 或裸 `npx`/`dlx`/`uvx`。
+   - **路径分流（Fail-Closed）**：多语言/重型 CI 对 PR 按变更路径跳过无关语言或容器 Job；对 `main` 推送、Tag 发版或改动 `.github/workflows/` / 共享契约时 fail-closed 执行全量校验。
+
+---
+
+## 6. 下游项目接入指南
+
+### 6.1 接入开发标准与统一 Agent 编程规范继承
+
+1. **按能力画像同步配置与 `AGENTS.md` 托管块（默认只读预览 `--dry-run`，确认后加 `--apply`）**：
+   - 专题规范位于 [standards/agent-specs/](standards/agent-specs/)，可选画像：`core`、`testing`、`supply-chain-ci`、`persistence-sqlite`、`memory-governance`。
+   - 下游仓可在 `.norma.toml` 声明 `profiles`、`[agent] managed_agents_md = true`、`docs_lang = "en" | "zh"` 以及 `[sync] skip_templates = [...]`（保护自定义 formatter 配置不被覆盖）。
    ```bash
-   # 预览即将同步的标准配置模板（不修改目标仓库）
-   python3 /path/to/norma/tools/sync_standards.py --target /path/to/your-repo --langs python,go
+   # 预览即将同步的标准配置、供应链基线与 AGENTS.md 托管块（不修改目标仓库）
+   python3 /path/to/norma/tools/norma_cli.py sync \
+     --target /path/to/your-repo --langs typescript \
+     --profiles core,testing,supply-chain-ci --docs-lang en \
+     --init-governance --init-supply-chain --sync-agent-spec --write-stamp
 
-   # 写入缺失或漂移的模板（新仓可加 --init-governance 初始化 RULES.md / AGENTS.md）
-   python3 /path/to/norma/tools/sync_standards.py --target /path/to/your-repo --langs python,go --apply
+   # 确认后落盘（只原地更新 Managed Block，绝不覆盖区块外的项目独有规则）
+   python3 /path/to/norma/tools/norma_cli.py sync \
+     --target /path/to/your-repo --langs typescript \
+     --profiles core,testing,supply-chain-ci --docs-lang en \
+     --init-governance --init-supply-chain --sync-agent-spec --write-stamp --apply
    ```
-2. **统一 `Makefile` 入口**：建议在项目根或语言子目录提供 `doctor`、`test`、`lint`、`fmt`、`check` 目标。
-3. **运行跨仓标准体检与卫生检查**（无需安装第三方包，纯 Python 3.11+ 标准库，支持全部 9 种语言）：
+2. **在下游 CI 中接入 Reusable Workflow（PR 自动强制门禁）**：
+   ```yaml
+   norma-standards:
+     uses: LiShuMing/norma/.github/workflows/norma-audit.yml@v0.3.0
+     with:
+       strict-warnings: false
+   ```
+   （升级到带 `norma-audit.yml` 的发布 Tag 后，每个 PR 将自动离线校验语言基线、Managed Block 完整性、供应链策略、CI 卫生与 Git diff 密钥卫生。）
+3. **本机多仓批量巡检与升级（零业务耦合）**：
+   在仓库外维护本机 `~/.config/norma/fleet.toml`（`schema_version = 1` + `repos = [...]`）：
+   ```bash
+   python3 /path/to/norma/tools/norma_cli.py fleet audit --config ~/.config/norma/fleet.toml --json
+   python3 /path/to/norma/tools/norma_cli.py fleet sync --config ~/.config/norma/fleet.toml --apply
+   ```
+4. **单仓离线体检与卫生检查**（纯 Python 3.11+ 标准库，支持全部 9 种语言）：
 
 ```bash
 # 检查本机工具链版本是否达标
 python3 /path/to/norma/tools/check_toolchains.py --lang python,go,rust,ts
 
-# 审计目标仓库是否符合 Norma 标准与版本钉扎
-python3 /path/to/norma/tools/check_standards.py --target /path/to/your-repo --langs python,go
+# 审计目标仓库是否符合 Norma 标准、托管 Agent 规范、依赖供应链与 CI 卫生
+python3 /path/to/norma/tools/norma_cli.py audit --target /path/to/your-repo --json
+
+# 单独运行离线依赖供应链 / CI 卫生审计
+python3 /path/to/norma/tools/check_dependencies.py --target /path/to/your-repo --json
+python3 /path/to/norma/tools/check_ci.py --target /path/to/your-repo --json
 
 # 在目标仓库中检查暂存区格式与安全卫生（或传入 --base / --head 用于 CI）
 python3 /path/to/norma/tools/check_formatting.py
 python3 /path/to/norma/tools/check_repo_hygiene.py
 ```
 
-### 4.2 接入多语言基础库
+### 6.2 接入多语言基础库
 
 - **Python**：根 `pyproject.toml`，支持 `uv pip install -e /path/to/norma` 或 `uv pip install "norma @ git+https://github.com/LiShuMing/norma.git"`（可选 extras：`[all-local]`、`[postgres,pgvector]`、`[mcp]`）。
 - **Go**：子模块 `go/`（`module github.com/LiShuMing/norma/go`，纯标准库零依赖），可直接 `require github.com/LiShuMing/norma/go` 或本地 `replace`。

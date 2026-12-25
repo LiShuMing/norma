@@ -32,9 +32,13 @@ python3 tools/norma_cli.py doctor --tier primary --strict --json
 # 2. Audit any repository against Norma standards (auto-reads .norma.toml)
 python3 tools/norma_cli.py audit --target /path/to/repo --json
 
-# 3. Preview (dry-run) or apply standard configs + .norma.toml stamp into a repository
-python3 tools/norma_cli.py sync --target /path/to/repo --langs python,go --init-governance --write-stamp
-python3 tools/norma_cli.py sync --target /path/to/repo --langs python,go --init-governance --write-stamp --apply
+# 3. Preview (dry-run) or apply standard configs + managed AGENTS.md block + .norma.toml stamp
+python3 tools/norma_cli.py sync --target /path/to/repo --langs python,go --profiles core,testing,supply-chain-ci --init-governance --init-supply-chain --sync-agent-spec --write-stamp
+python3 tools/norma_cli.py sync --target /path/to/repo --langs python,go --profiles core,testing,supply-chain-ci --init-governance --init-supply-chain --sync-agent-spec --write-stamp --apply
+
+# 4. Audit or sync multiple repositories from a local fleet.toml (kept outside Norma)
+python3 tools/norma_cli.py fleet audit --config ~/.config/norma/fleet.toml --json
+python3 tools/norma_cli.py fleet sync --config ~/.config/norma/fleet.toml --json
 
 # 4. Print version-pinned dependency & import snippet for Python, Go, Rust, or TypeScript
 python3 tools/norma_cli.py snippet --lang go --source git
